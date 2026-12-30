@@ -1,8 +1,10 @@
-# PocketNT Linux x86-64 + Wayland Port
+# Linux x86-64 + Wayland Fork (based on PocketNT)
 
-This branch (`linux-x64-port`) ports [PocketNT](https://github.com/everettjf/PocketNT) to **Linux x86-64** with a native **Wayland** frontend (`pntwayland`) and GNOME/Freedesktop desktop integration — enabling Windows x64 applications (such as **LINE Desktop**) to run directly on Linux without Wine or a VM.
+This branch (`linux-x64-port`) is an **unofficial community fork based on [PocketNT](https://github.com/everettjf/PocketNT)**, adding **Linux x86-64** support with a native **Wayland** frontend (`pntwayland`) and GNOME/Freedesktop desktop integration — enabling Windows x64 applications (such as **LINE Desktop**) to run directly on Linux without Wine or a VM.
 
-> **Important**: This repository contains **only open-source PocketNT code and Linux integration scripts** (GPLv3). It does **not** include any Windows DLLs, Windows ISOs, or proprietary applications. You must supply your own official Windows 11 x64 ISO to build `rootfs/`.
+> **Disclaimer & Additional Terms**: This is an independent fork based on PocketNT and is not affiliated with, checked, or endorsed by the PocketNT authors. If you publish or redistribute modified builds derived from this branch, please follow the naming and icon rules in [ADDITIONAL-TERMS.md](ADDITIONAL-TERMS.md).
+>
+> **Important**: This repository contains **only open-source code and Linux integration scripts** (GPLv3). It does **not** include any Windows DLLs, Windows ISOs, or proprietary applications. You must supply your own official Windows 11 x64 ISO to build `rootfs/`.
 
 ---
 
