@@ -2,6 +2,7 @@
 #include "../boot.hpp"
 #include "../syscall.hpp"
 #include "draw.hpp"
+#include "../log.hpp"
 #include "window.hpp"
 
 namespace pn::win32k {
@@ -21,12 +22,16 @@ void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from) {
     i32 sx, sy;
     if (keyboard) set_cursor_pos((w->rect().left + w->rect().right) / 2, w->rect().top + dp(12));
     cursor_pos(sx, sy);
-    if (!keyboard) {  // where the button went down; the pointer may be further by now
-        sx = static_cast<i16>(from);
-        sy = static_cast<i16>(from >> 16);
-    }
     bool move = hit == 2;
     if (move && (w->style() & WS_MINIMIZE)) return;
+    // In seamless view mode (1 Windows window = 1 Linux Wayland window), delegate interactive
+    // titlebar move / border resize directly to the Wayland compositor (xdg_toplevel_move/resize).
+    if (!keyboard && w->view_w && (move || (hit >= 10 && hit <= 17))) {
+        display().drag_edge.store(hit, std::memory_order_relaxed);
+        display().drag_hwnd.store(w->hwnd, std::memory_order_release);
+        display().ev.notify_all();
+        return;
+    }
     bool maximized = (w->style() & WS_MAXIMIZE) != 0;
     if (maximized && !move) return;
     bool left = hit == 10 || hit == 13 || hit == 16, right = hit == 11 || hit == 14 || hit == 17;
@@ -89,9 +94,12 @@ void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from) {
             moved = true;
             Rect r = start;
             if (move) {
-                // The caption stays where a finger can reach it.
+                // Keep the caption reachable vertically and at least part of the window on screen horizontally.
                 dy = std::max(dy, -start.top);
                 dy = std::min(dy, screen_h() - dp(24) - start.top);
+                const i32 margin = std::min(dp(80), std::max(1, start.width()));
+                dx = std::max(dx, margin - start.right);
+                dx = std::min(dx, screen_w() - margin - start.left);
                 r = offset(start, dx, dy);
             } else {
                 if (left) r.left = std::clamp(r.left + dx, r.right - mm.max_track[0], r.right - mm.min_track[0]);

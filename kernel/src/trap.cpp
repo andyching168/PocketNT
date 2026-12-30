@@ -1,5 +1,9 @@
 #include <algorithm>
+#if defined(__x86_64__)
+#include <asm/prctl.h>
+#else
 #include <asm/sigcontext.h>
+#endif
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -49,6 +53,288 @@ static bool host_pc(u64 pc) {
 }
 
 // ---- register state -------------------------------------------------------------------
+
+#if defined(__x86_64__)
+
+static thread_local volatile uint8_t t_syscall_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+static u64 g_libc_text_start = 0, g_libc_text_len = 0;
+
+static inline void restore_host_fs() {
+    if (!g_wow) return;
+    u64 hfs = 0;
+    asm volatile("movq %%gs:0x1F00, %0" : "=r"(hfs));
+    if (hfs) asm volatile("wrfsbase %0" : : "r"(hfs) : "memory");
+}
+
+static inline void enter_wow_fs() {
+    if (!g_wow) return;
+    u16 sel = 0;
+    asm volatile("movw %%gs:0x1F10, %0" : "=r"(sel));
+    if (sel) asm volatile("movw %0, %%fs" : : "r"(sel) : "memory");
+}
+
+struct SelGuard {
+    uint8_t prev;
+    SelGuard() {
+        restore_host_fs();
+        prev = t_syscall_selector;
+        t_syscall_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    }
+    ~SelGuard() {
+        t_syscall_selector = prev;
+        if (prev == SYSCALL_DISPATCH_FILTER_BLOCK) enter_wow_fs();
+    }
+};
+
+#define ENTER_HOST() SelGuard sel_guard_
+
+void context_from_uc(const ucontext_t* ucc, Context& c) {
+    auto* uc = const_cast<ucontext_t*>(ucc);
+    const auto& g = uc->uc_mcontext.gregs;
+    std::memset(&c, 0, sizeof(c));
+    c.ContextFlags = CONTEXT_FULL;
+    c.SegCs = static_cast<u16>(g[REG_CSGSFS] & 0xFFFF);
+    if (!c.SegCs) c.SegCs = 0x33;
+    c.SegDs = 0x2B;
+    c.SegEs = 0x2B;
+    c.SegFs = 0x53;
+    c.SegGs = 0x2B;
+    c.SegSs = 0x2B;
+    c.EFlags = static_cast<u32>(g[REG_EFL]);
+    c.Rax = static_cast<u64>(g[REG_RAX]);
+    c.Rcx = static_cast<u64>(g[REG_RCX]);
+    c.Rdx = static_cast<u64>(g[REG_RDX]);
+    c.Rbx = static_cast<u64>(g[REG_RBX]);
+    c.Rsp = static_cast<u64>(g[REG_RSP]);
+    c.Rbp = static_cast<u64>(g[REG_RBP]);
+    c.Rsi = static_cast<u64>(g[REG_RSI]);
+    c.Rdi = static_cast<u64>(g[REG_RDI]);
+    c.R8 = static_cast<u64>(g[REG_R8]);
+    c.R9 = static_cast<u64>(g[REG_R9]);
+    c.R10 = static_cast<u64>(g[REG_R10]);
+    c.R11 = static_cast<u64>(g[REG_R11]);
+    c.R12 = static_cast<u64>(g[REG_R12]);
+    c.R13 = static_cast<u64>(g[REG_R13]);
+    c.R14 = static_cast<u64>(g[REG_R14]);
+    c.R15 = static_cast<u64>(g[REG_R15]);
+    c.Rip = static_cast<u64>(g[REG_RIP]);
+    if (auto* f = uc->uc_mcontext.fpregs) {
+        c.MxCsr = f->mxcsr;
+        c.FltSave.ControlWord = f->cwd;
+        c.FltSave.StatusWord = f->swd;
+        c.FltSave.TagWord = static_cast<u8>(f->ftw);
+        c.FltSave.ErrorOpcode = f->fop;
+        c.FltSave.ErrorOffset = static_cast<u32>(f->rip);
+        c.FltSave.ErrorSelector = static_cast<u16>(f->rip >> 32);
+        c.FltSave.DataOffset = static_cast<u32>(f->rdp);
+        c.FltSave.DataSelector = static_cast<u16>(f->rdp >> 32);
+        c.FltSave.MxCsr = f->mxcsr;
+        c.FltSave.MxCsr_Mask = f->mxcr_mask;
+        std::memcpy(c.FltSave.FloatRegisters, f->_st, sizeof(c.FltSave.FloatRegisters));
+        std::memcpy(c.FltSave.XmmRegisters, f->_xmm, sizeof(c.FltSave.XmmRegisters));
+    } else {
+        c.MxCsr = 0x1F80;
+        c.FltSave.ControlWord = 0x027F;
+        c.FltSave.MxCsr = 0x1F80;
+    }
+}
+
+void context_to_uc(const Context& c, ucontext_t* uc) {
+    auto& g = uc->uc_mcontext.gregs;
+    u32 fl = c.ContextFlags;
+    if ((fl & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+        g[REG_RAX] = static_cast<greg_t>(c.Rax);
+        g[REG_RCX] = static_cast<greg_t>(c.Rcx);
+        g[REG_RDX] = static_cast<greg_t>(c.Rdx);
+        g[REG_RBX] = static_cast<greg_t>(c.Rbx);
+        g[REG_RBP] = static_cast<greg_t>(c.Rbp);
+        g[REG_RSI] = static_cast<greg_t>(c.Rsi);
+        g[REG_RDI] = static_cast<greg_t>(c.Rdi);
+        g[REG_R8] = static_cast<greg_t>(c.R8);
+        g[REG_R9] = static_cast<greg_t>(c.R9);
+        g[REG_R10] = static_cast<greg_t>(c.R10);
+        g[REG_R11] = static_cast<greg_t>(c.R11);
+        g[REG_R12] = static_cast<greg_t>(c.R12);
+        g[REG_R13] = static_cast<greg_t>(c.R13);
+        g[REG_R14] = static_cast<greg_t>(c.R14);
+        g[REG_R15] = static_cast<greg_t>(c.R15);
+    }
+    if ((fl & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+        g[REG_RSP] = static_cast<greg_t>(c.Rsp);
+        g[REG_RIP] = static_cast<greg_t>(c.Rip);
+        // Only user-modifiable status flags.
+        g[REG_EFL] = (g[REG_EFL] & ~0x00000DD5ll) | (c.EFlags & 0x00000DD5u);
+    }
+    if ((fl & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+        if (auto* f = uc->uc_mcontext.fpregs) {
+            f->cwd = c.FltSave.ControlWord;
+            f->swd = c.FltSave.StatusWord;
+            f->ftw = c.FltSave.TagWord;
+            f->fop = c.FltSave.ErrorOpcode;
+            f->mxcsr = c.FltSave.MxCsr ? c.FltSave.MxCsr : c.MxCsr;
+            std::memcpy(f->_st, c.FltSave.FloatRegisters, sizeof(c.FltSave.FloatRegisters));
+            std::memcpy(f->_xmm, c.FltSave.XmmRegisters, sizeof(c.FltSave.XmmRegisters));
+        }
+    }
+}
+
+void raise_exception(ucontext_t* uc, const ExceptionRecord& rec) {
+    Context ctx;
+    context_from_uc(uc, ctx);
+    // Windows x64 KiUserExceptionDispatcher expects CONTEXT at [rsp] and EXCEPTION_RECORD at [rsp + 0x4F0].
+    u64 sp = align_down(ctx.Rsp - 0x5A0, 16);
+    if (!AddressSpace::get().writable(sp, 0x5A0)) {
+        logf("[exception] %08x at %llx: no room on the stack, terminating", rec.ExceptionCode,
+             (unsigned long long)rec.ExceptionAddress);
+        exit_process(rec.ExceptionCode);
+    }
+    std::memset(gp<void>(sp), 0, 0x5A0);
+    std::memcpy(gp<void>(sp), &ctx, sizeof(ctx));
+    std::memcpy(gp<void>(sp + 0x4F0), &rec, sizeof(rec));
+    uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(sp);
+    uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(g_ntdll.KiUserExceptionDispatcher);
+    uc->uc_mcontext.gregs[REG_CSGSFS] = (uc->uc_mcontext.gregs[REG_CSGSFS] & ~0xFFFFll) | 0x33;
+}
+
+static void to_emulator(ucontext_t*) {}
+
+bool deliver_apc(ucontext_t* uc, u32 status_for_rax) {
+    Thread* th = t_self;
+    if (!th) return false;
+    Apc apc;
+    {
+        std::lock_guard lk(wait_mutex());
+        if (th->apcs.empty()) return false;
+        apc = th->apcs.front();
+        th->apcs.pop_front();
+    }
+    Context ctx;
+    context_from_uc(uc, ctx);
+    ctx.Rax = status_for_rax;
+    ctx.P1Home = apc.arg1;
+    ctx.P2Home = apc.arg2;
+    ctx.P3Home = apc.arg3;
+    ctx.P4Home = apc.routine;
+    u64 sp = align_down(ctx.Rsp - 0x520, 16);
+    std::memset(gp<void>(sp), 0, 0x520);
+    std::memcpy(gp<void>(sp), &ctx, sizeof(ctx));
+    *gp<u32>(sp + 0x4F4) = 1;  // KCONTINUE_ARGUMENT.ContinueFlags: TestAlert=1
+    uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(sp);
+    uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(g_ntdll.KiUserApcDispatcher);
+    return true;
+}
+
+static void dump_and_die(const char* what, siginfo_t* si, ucontext_t* uc) {
+    const auto& g = uc->uc_mcontext.gregs;
+    logf("[crash] %s in %s code: addr=%llx rip=%llx rsp=%llx rbp=%llx err=%llx", what,
+         host_pc(static_cast<u64>(g[REG_RIP])) ? "kernel" : "Windows", (unsigned long long)si->si_addr,
+         (unsigned long long)g[REG_RIP], (unsigned long long)g[REG_RSP], (unsigned long long)g[REG_RBP],
+         (unsigned long long)g[REG_ERR]);
+    logf("  rax=%016llx rcx=%016llx rdx=%016llx rbx=%016llx",
+         (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RCX],
+         (unsigned long long)g[REG_RDX], (unsigned long long)g[REG_RBX]);
+    logf("  rsi=%016llx rdi=%016llx r8 =%016llx r9 =%016llx",
+         (unsigned long long)g[REG_RSI], (unsigned long long)g[REG_RDI],
+         (unsigned long long)g[REG_R8], (unsigned long long)g[REG_R9]);
+    logf("  r10=%016llx r11=%016llx r12=%016llx r13=%016llx",
+         (unsigned long long)g[REG_R10], (unsigned long long)g[REG_R11],
+         (unsigned long long)g[REG_R12], (unsigned long long)g[REG_R13]);
+    logf("  r14=%016llx r15=%016llx",
+         (unsigned long long)g[REG_R14], (unsigned long long)g[REG_R15]);
+    _exit(128 + si->si_signo);
+}
+
+void dump_state(ucontext_t* uc, u64 addr) {
+    MemInfo mi;
+    if (addr && AddressSpace::get().query(addr, mi))
+        logf("  memory at %llx: base %llx alloc %llx size %llx state %x protect %x type %x",
+             (unsigned long long)addr, (unsigned long long)mi.BaseAddress,
+             (unsigned long long)mi.AllocationBase, (unsigned long long)mi.RegionSize, mi.State,
+             mi.Protect, mi.Type);
+    const auto& g = uc->uc_mcontext.gregs;
+    u64 mask = AddressSpace::get().limit() - 1;
+    u64 fp = static_cast<u64>(g[REG_RBP]);
+    std::string bt;
+    for (int k = 0; k < 32 && fp && AddressSpace::get().readable(fp, 16); ++k) {
+        char b[24];
+        std::snprintf(b, sizeof(b), " %llx", (unsigned long long)(*gp<u64>(fp + 8) & mask));
+        bt += b;
+        fp = *gp<u64>(fp);
+    }
+    logf("  backtrace: rip=%llx rsp=%llx%s", (unsigned long long)g[REG_RIP], (unsigned long long)g[REG_RSP], bt.c_str());
+    logf("  rax=%016llx rcx=%016llx rdx=%016llx rbx=%016llx",
+         (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RCX],
+         (unsigned long long)g[REG_RDX], (unsigned long long)g[REG_RBX]);
+    logf("  rsi=%016llx rdi=%016llx r8 =%016llx r9 =%016llx",
+         (unsigned long long)g[REG_RSI], (unsigned long long)g[REG_RDI],
+         (unsigned long long)g[REG_R8], (unsigned long long)g[REG_R9]);
+    logf("  r10=%016llx r11=%016llx r12=%016llx r13=%016llx",
+         (unsigned long long)g[REG_R10], (unsigned long long)g[REG_R11],
+         (unsigned long long)g[REG_R12], (unsigned long long)g[REG_R13]);
+    logf("  r14=%016llx r15=%016llx",
+         (unsigned long long)g[REG_R14], (unsigned long long)g[REG_R15]);
+}
+
+static void on_fault(int sig, siginfo_t* si, void* ucv) {
+    ENTER_HOST();
+    auto* uc = static_cast<ucontext_t*>(ucv);
+    u64 pc = static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]);
+    if (host_pc(pc) || !g_ntdll.KiUserExceptionDispatcher) dump_and_die(strsignal(sig), si, uc);
+    u64 addr = reinterpret_cast<u64>(si->si_addr);
+
+    // __fastfail on x64 is `int 0x29` (CD 29), which Linux delivers as SIGSEGV with SI_KERNEL.
+    if (sig == SIGSEGV && AddressSpace::get().readable(pc, 2) && *gp<u16>(pc) == 0x29CD) {
+        logf("[fastfail] code %llu at rip=%llx on thread %d",
+             (unsigned long long)uc->uc_mcontext.gregs[REG_RCX], (unsigned long long)pc, (int)gettid());
+        dump_state(uc, 0);
+        exit_process(0xC0000409);
+    }
+
+    ExceptionRecord rec{};
+    rec.ExceptionAddress = pc;
+    switch (sig) {
+        case SIGSEGV:
+        case SIGBUS: {
+            if (sig == SIGSEGV && AddressSpace::get().clear_guard(addr)) {
+                rec.ExceptionCode = st::GUARD_PAGE_VIOLATION;
+            } else if (sig == SIGBUS && si->si_code == BUS_ADRALN) {
+                rec.ExceptionCode = st::DATATYPE_MISALIGNMENT;
+            } else {
+                rec.ExceptionCode = st::ACCESS_VIOLATION;
+            }
+            u64 err = static_cast<u64>(uc->uc_mcontext.gregs[REG_ERR]);
+            u64 kind = (err & 16) ? 8 : ((err & 2) ? 1 : 0);  // execute, write, read
+            rec.NumberParameters = 2;
+            rec.ExceptionInformation[0] = kind;
+            rec.ExceptionInformation[1] = addr;
+            if (g_verbose >= 1)
+                logf("[exception] %s (%s %llx) at rip=%llx",
+                     rec.ExceptionCode == st::DATATYPE_MISALIGNMENT ? "unaligned" : "access violation",
+                     kind == 1 ? "write" : kind == 8 ? "execute" : "read", (unsigned long long)addr, (unsigned long long)pc);
+            if (g_verbose >= 2) dump_state(uc, addr);
+            break;
+        }
+        case SIGILL:
+            rec.ExceptionCode = st::ILLEGAL_INSTRUCTION;
+            if (g_verbose >= 2 && AddressSpace::get().readable(pc, 4))
+                logf("[exception] illegal instruction %08x at rip=%llx", *gp<u32>(pc), (unsigned long long)pc);
+            break;
+        case SIGFPE:
+            rec.ExceptionCode = st::INTEGER_DIVIDE_BY_ZERO;
+            break;
+        case SIGTRAP:
+            rec.ExceptionCode = st::BREAKPOINT;
+            rec.NumberParameters = 1;
+            if (pc > 0 && AddressSpace::get().readable(pc - 1, 1) && *gp<u8>(pc - 1) == 0xCC) {
+                rec.ExceptionAddress = pc - 1;
+                uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(pc - 1);
+            }
+            break;
+    }
+    raise_exception(uc, rec);
+}
+
+#else
 
 static fpsimd_context* fpsimd_of(ucontext_t* uc) {
     auto* p = reinterpret_cast<u8*>(uc->uc_mcontext.__reserved);
@@ -483,6 +769,7 @@ static void on_fault(int sig, siginfo_t* si, void* ucv) {
     }
     raise_exception(uc, rec);
 }
+#endif
 
 // ---- user-mode callbacks ------------------------------------------------------------------
 
@@ -493,6 +780,10 @@ struct Thread::Callout {
 };
 
 constexpr size_t kAltStack = 512 * 1024;
+
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM (1U << 31)
+#endif
 
 static void set_signal_stack(void* p) {
     stack_t ss{};
@@ -517,11 +808,20 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     }
     u64 sp = align_down(c.sp() - 0x100 - align_up(len, 16), 16);
     if (!AddressSpace::get().writable(sp, 0x100 + len)) return st::STACK_OVERFLOW;
+#if defined(__x86_64__)
+    u64 buf = sp + 0x40;
+    if (len) std::memcpy(gp<void>(buf), in, len);
+    // Windows x64 KiUserCallbackDispatcher reads InputBuffer at [rsp+0x20], InputLength at [rsp+0x28], ApiNumber at [rsp+0x2C].
+    *gp<u64>(sp + 0x20) = buf;
+    *gp<u32>(sp + 0x28) = len;
+    *gp<u32>(sp + 0x2C) = api;
+#else
     u64 buf = sp + 0x20;
     if (len) std::memcpy(gp<void>(buf), in, len);
     *gp<u64>(sp) = buf;      // KiUserCallbackDispatcher reads InputBuffer, InputLength, ApiNumber
     *gp<u32>(sp + 8) = len;
     *gp<u32>(sp + 12) = api;
+#endif
 
     Thread::Callout co;
     th->callouts.push_back(&co);
@@ -529,14 +829,29 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     ucontext_t* call = th->in_call.exchange(nullptr);  // it is in its program for as long
     if (sigsetjmp(co.back, 1) == 0) {
         set_signal_stack(th->callout_stacks[depth]);
+#if defined(__x86_64__)
+        u64 regs[19] = {};
+        regs[4] = sp;
+        regs[5] = c.fp();
+        regs[16] = g_ntdll.KiUserCallbackDispatcher;
+        regs[17] = reinterpret_cast<u64>(&t_syscall_selector);
+        regs[18] = th->wow_fs_sel;
+        pn_enter(regs);
+#else
         u64 regs[33] = {};
         regs[18] = th->teb;
         regs[29] = c.x(29);
         regs[31] = sp;
         regs[32] = g_ntdll.KiUserCallbackDispatcher;
         pn_enter(regs);
+#endif
     }
+#if defined(__x86_64__)
+    restore_host_fs();
+    t_syscall_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+#else
     ENTER_HOST();
+#endif
     th->in_call.store(call);
     win32k::user_relock(locked);
     th->callouts.pop_back();
@@ -544,7 +859,7 @@ NTSTATUS user_callback(Call& c, u32 api, const void* in, u32 len, std::vector<u8
     return co.status;
 }
 
-// The return address of a guest_call: hands x0 back through NtCallbackReturn.
+// The return address of a guest_call: hands return value back through NtCallbackReturn.
 static u64 guest_return_stub() {
     static u64 stub = [] {
         u64 svc = pe_export(g_ntdll.base, "NtCallbackReturn");
@@ -553,6 +868,28 @@ static u64 guest_return_stub() {
         auto& as = AddressSpace::get();
         if (!nt_success(as.allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)))
             fatal("no memory for the guest call stub");
+#if defined(__x86_64__)
+        const u8* sp = gp<u8>(svc);
+        if (sp[0] != 0x4C || sp[1] != 0x8B || sp[2] != 0xD1 || sp[3] != 0xB8)
+            fatal("unexpected NtCallbackReturn stub");
+        u32 ssn = 0;
+        std::memcpy(&ssn, sp + 4, 4);
+        u8 code[] = {
+            0x48, 0x83, 0xEC, 0x28,              // sub rsp, 0x28
+            0x48, 0x89, 0x04, 0x24,              // mov [rsp], rax
+            0x49, 0x89, 0xE2,                    // mov r10, rsp
+            0xBA, 0x08, 0x00, 0x00, 0x00,        // mov edx, 8
+            0x45, 0x31, 0xC0,                    // xor r8d, r8d
+            0xB8, 0x00, 0x00, 0x00, 0x00,        // mov eax, ssn
+            0x0F, 0x05,                          // syscall
+            0xCC,                                // int3
+        };
+        std::memcpy(code + 20, &ssn, 4);
+        std::memcpy(gp<void>(base), code, sizeof(code));
+        u32 old = 0;
+        as.protect(base, size, PAGE_EXECUTE_READ, old);
+        return base;
+#else
         u32* p = gp<u32>(base);
         p[0] = 0xF81F0FE0;  // str x0, [sp, #-16]!
         p[1] = 0x910003E0;  // mov x0, sp
@@ -570,6 +907,7 @@ static u64 guest_return_stub() {
         ec_mark(base, size, true);
         __builtin___clear_cache(gp<char>(base), gp<char>(base + 36));
         return base;
+#endif
     }();
     return stub;
 }
@@ -591,6 +929,27 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
     u32 locked = win32k::user_unlock_all();  // user code runs without the user lock
     if (sigsetjmp(co.back, 1) == 0) {
         set_signal_stack(th->callout_stacks[depth]);
+#if defined(__x86_64__)
+        // Windows x64 ABI: rcx, rdx, r8, r9, then [rsp+0x28..]; [rsp] = return address, rsp % 16 == 8.
+        sp -= 0x48;
+        *gp<u64>(sp) = ret;
+        u64 regs[19] = {};
+        int i = 0;
+        for (u64 a : args) {
+            if (i == 0) regs[1] = a;       // rcx
+            else if (i == 1) regs[2] = a;  // rdx
+            else if (i == 2) regs[8] = a;  // r8
+            else if (i == 3) regs[9] = a;  // r9
+            else if (i < 8) *gp<u64>(sp + 0x28 + static_cast<u64>(i - 4) * 8) = a;
+            ++i;
+        }
+        regs[4] = sp;
+        regs[5] = c.fp();
+        regs[16] = fn;
+        regs[17] = reinterpret_cast<u64>(&t_syscall_selector);
+        regs[18] = th->wow_fs_sel;
+        pn_enter(regs);
+#else
         u64 regs[33] = {};
         int i = 0;
         for (u64 a : args) if (i < 8) regs[i++] = a;
@@ -614,8 +973,14 @@ u64 guest_call(Call& c, u64 fn, std::initializer_list<u64> args) {
             regs[32] = g_ntdll.KiUserEmulationDispatcher;
         }
         pn_enter(regs);
+#endif
     }
+#if defined(__x86_64__)
+    restore_host_fs();
+    t_syscall_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+#else
     ENTER_HOST();
+#endif
     win32k::user_relock(locked);
     th->callouts.pop_back();
     u64 r = 0;
@@ -646,9 +1011,14 @@ void log_own_stack(ucontext_t* uc) {
         a = (a & 0xFFFFFFFFFFull) - (reinterpret_cast<u64>(&__executable_start) & 0xFFFFFFFFFFull);
         n += std::snprintf(out + n, sizeof out - n, " %llx", static_cast<unsigned long long>(a));
     };
+#if defined(__x86_64__)
+    add(static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]));
+    u64 fp = static_cast<u64>(uc->uc_mcontext.gregs[REG_RBP]);
+#else
     add(uc->uc_mcontext.pc);
     add(uc->uc_mcontext.regs[30]);
     u64 fp = uc->uc_mcontext.regs[29];
+#endif
     for (int i = 0; i < 24 && fp && !(fp & 7); ++i) {
         u64 frame[2];
         iovec to{frame, sizeof frame}, from{reinterpret_cast<void*>(fp), sizeof frame};
@@ -693,6 +1063,25 @@ void stop_other_threads() {
 
 static void merge_context(const Context& from, Context& to) {
     u32 fl = from.ContextFlags;
+#if defined(__x86_64__)
+    if ((fl & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+        to.Rax = from.Rax; to.Rcx = from.Rcx; to.Rdx = from.Rdx; to.Rbx = from.Rbx;
+        to.Rbp = from.Rbp; to.Rsi = from.Rsi; to.Rdi = from.Rdi;
+        to.R8 = from.R8; to.R9 = from.R9; to.R10 = from.R10; to.R11 = from.R11;
+        to.R12 = from.R12; to.R13 = from.R13; to.R14 = from.R14; to.R15 = from.R15;
+    }
+    if ((fl & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
+        to.Rsp = from.Rsp;
+        to.Rip = from.Rip;
+        to.EFlags = from.EFlags;
+        to.SegCs = from.SegCs;
+        to.SegSs = from.SegSs;
+    }
+    if ((fl & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+        to.MxCsr = from.MxCsr;
+        to.FltSave = from.FltSave;
+    }
+#else
     if ((fl & CONTEXT_INTEGER) == CONTEXT_INTEGER) std::memcpy(to.X, from.X, 29 * sizeof(u64));
     if ((fl & CONTEXT_CONTROL) == CONTEXT_CONTROL) {
         to.X[29] = from.X[29];
@@ -707,6 +1096,7 @@ static void merge_context(const Context& from, Context& to) {
         to.Fpcr = from.Fpcr;
         to.Fpsr = from.Fpsr;
     }
+#endif
 }
 
 // wait_mutex() held.
@@ -723,21 +1113,28 @@ static u32* doorbell(const Thread& th) {
 
 // The thread is in translated code, or in the translator, where it may hold locks: not a place to stop it.
 static bool translating(const Thread& th, const ucontext_t* uc) {
+#if defined(__x86_64__)
+    (void)th; (void)uc;
+    return false;
+#else
     if (!doorbell(th) || !ec_native(uc->uc_mcontext.pc)) return false;
     auto ours = [](u64 at) { return at >= g_translator && at < g_translator_end; };
     const bool entering = uc->uc_mcontext.pc - g_ntdll.KiUserEmulationDispatcher < 0x40;
     return *gp<u8>(*gp<u64>(th.teb + kTebChpeV2CpuAreaInfo)) || entering || ours(uc->uc_mcontext.pc) || ours(uc->uc_mcontext.regs[30]);
+#endif
 }
 
 // This thread is about to run its program again at uc: what others asked for happens first.
 static void obey(Thread* th, ucontext_t* uc) {
     {
         std::unique_lock lk(wait_mutex());
+#if !defined(__x86_64__)
         if (g_ec && uc->uc_mcontext.pc == g_ntdll.KiUserEmulationDispatcher) {  // on its way there: still where it was
             Context ctx;
             std::memcpy(&ctx, gp<void>(uc->uc_mcontext.sp), sizeof ctx);
             context_to_uc(ctx, uc);
         }
+#endif
         if (translating(*th, uc) && ++th->rings < (th->ending ? 80 : 500)) {  // who wants it to stop asks again soon
             __atomic_store_n(doorbell(*th), 1, __ATOMIC_SEQ_CST);
             return;
@@ -747,9 +1144,13 @@ static void obey(Thread* th, ucontext_t* uc) {
         while (th->suspend_count > 0 && !th->ending) wait_cv().wait(lk);
         th->halted = nullptr;
         if (th->set_context) {
+#if defined(__x86_64__)
+            context_to_uc(*th->set_context, uc);
+#else
             u64 x18 = uc->uc_mcontext.regs[18];
             context_to_uc(*th->set_context, uc);
             uc->uc_mcontext.regs[18] = x18;
+#endif
             th->set_context.reset();
         }
         if (u32* bell = doorbell(*th); bell && *bell) __atomic_store_n(bell, 0, __ATOMIC_SEQ_CST);
@@ -801,7 +1202,9 @@ static bool current_context(Thread& th, Context& out) {
     else if (!th.started) out = th.first;
     else return false;
     if (th.set_context) merge_context(*th.set_context, out);
+#if !defined(__x86_64__)
     out.X[18] = th.teb;
+#endif
     return true;
 }
 
@@ -859,11 +1262,20 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
     ENTER_HOST();
     auto* uc = static_cast<ucontext_t*>(ucv);
     if (t_self) t_self->in_call.store(uc);
+#if defined(__x86_64__)
+    u64 pc = static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]);
+    if (!AddressSpace::get().readable(pc - 2, 2) || *gp<u16>(pc - 2) != 0x050F)
+        dump_and_die("unexpected system call", si, uc);
+    u32 ssn = static_cast<u32>(uc->uc_mcontext.gregs[REG_RAX]);
+    Call c{uc, t_self};
+    dispatch_syscall(ssn, c);
+#else
     u64 pc = uc->uc_mcontext.pc;
     u32 insn = *gp<u32>(pc - 4);
     if ((insn & 0xFFE0001F) != 0xD4000001) dump_and_die("unexpected system call", si, uc);
     Call c{uc, t_self};
     dispatch_syscall((insn >> 5) & 0xFFFF, c);
+#endif
     if (stopped()) park();
     if (Thread* th = t_self) {
         // Whoever suspends it takes in_call for a sign that it will look here.
@@ -876,7 +1288,11 @@ static void on_sigsys(int, siginfo_t* si, void* ucv) {
 static void on_stop(int, siginfo_t*, void* ucv) {
     ENTER_HOST();
     auto* uc = static_cast<ucontext_t*>(ucv);
+#if defined(__x86_64__)
+    bool in_program = !host_pc(static_cast<u64>(uc->uc_mcontext.gregs[REG_RIP]));
+#else
     bool in_program = !host_pc(uc->uc_mcontext.pc);
+#endif
     if (process().exiting.load(std::memory_order_relaxed)) g_stop_seen.fetch_add(1);
     if (!in_program) return;
     leave_piece(uc);
@@ -884,19 +1300,36 @@ static void on_stop(int, siginfo_t*, void* ucv) {
     if (t_self && t_self->control.load()) obey(t_self, uc), to_emulator(uc);
 }
 
-// ---- seccomp ------------------------------------------------------------------------------
+// ---- seccomp / syscall user dispatch ------------------------------------------------------
 
 static void install_seccomp() {
     FILE* f = std::fopen("/proc/self/maps", "re");
     if (!f) fatal("cannot read /proc/self/maps");
     char line[512];
+#if defined(__x86_64__)
+    const u64 libc_fn = reinterpret_cast<u64>(&sigaction);
+#endif
     while (std::fgets(line, sizeof(line), f)) {
         unsigned long long a, b;
         char perms[8] = {};
-        if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') g_host_text.emplace_back(a, b);
+        if (std::sscanf(line, "%llx-%llx %7s", &a, &b, perms) == 3 && perms[2] == 'x') {
+            g_host_text.emplace_back(a, b);
+#if defined(__x86_64__)
+            if (libc_fn >= a && libc_fn < b) {
+                g_libc_text_start = a;
+                g_libc_text_len = b - a;
+            }
+#endif
+        }
     }
     std::fclose(f);
 
+#if defined(__x86_64__)
+    if (!g_libc_text_start) fatal("cannot find libc text range for PR_SET_SYSCALL_USER_DISPATCH");
+    PN_INFO("[trap] syscall user dispatch ready: libc range %llx-%llx (%zu host code ranges)",
+            (unsigned long long)g_libc_text_start, (unsigned long long)(g_libc_text_start + g_libc_text_len),
+            g_host_text.size());
+#else
     // Split ranges so each lies within one 4 GiB window; BPF compares 32 bits at a time.
     std::vector<std::pair<u64, u64>> parts;
     for (auto [a, b] : g_host_text) {
@@ -931,6 +1364,7 @@ static void install_seccomp() {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) fatal("PR_SET_NO_NEW_PRIVS failed");
     if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &fp) != 0) fatal("seccomp filter rejected: %s", strerror(errno));
     PN_INFO("[trap] seccomp active: %zu host code ranges pass, every other svc traps", g_host_text.size());
+#endif
 }
 
 // Without the handler the question where a thread is would end its process.
@@ -970,6 +1404,20 @@ void trap_thread_init(Thread* th) {
     sigset_t all;
     sigemptyset(&all);
     pthread_sigmask(SIG_SETMASK, &all, nullptr);
+#if defined(__x86_64__)
+    if (syscall(SYS_arch_prctl, ARCH_SET_GS, th->teb) != 0)
+        fatal("ARCH_SET_GS failed: %s", strerror(errno));
+    if (g_wow) {
+        u64 hfs = 0;
+        asm volatile("rdfsbase %0" : "=r"(hfs));
+        *gp<u64>(th->teb + 0x1F00) = hfs;
+        *gp<u16>(th->teb + 0x1F10) = th->wow_fs_sel;
+    }
+    t_syscall_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, g_libc_text_start, g_libc_text_len,
+              const_cast<uint8_t*>(&t_syscall_selector)) != 0)
+        fatal("PR_SET_SYSCALL_USER_DISPATCH failed: %s", strerror(errno));
+#endif
 }
 
 // ---- threads -----------------------------------------------------------------------------
@@ -1019,6 +1467,22 @@ u64 next_client_id() {
     trap_thread_init(th);
     // The thread starts in LdrInitializeThunk with a CONTEXT on its stack that NtContinue
     // later resumes at RtlUserThreadStart.
+#if defined(__x86_64__)
+    u64 sp = align_down(ctx.Rsp - sizeof(Context) - 0x40, 16);
+    std::memcpy(gp<void>(sp), &ctx, sizeof(Context));
+    if (sigsetjmp(th->exit_jmp, 1) == 0) {
+        u64 regs[19] = {};
+        regs[1] = sp;                     // rcx = Context
+        regs[2] = g_ntdll.base;           // rdx = NtdllBase
+        regs[4] = sp - 0x28;              // rsp (shadow space + 8-byte alignment)
+        regs[16] = g_ntdll.LdrInitializeThunk;
+        regs[17] = reinterpret_cast<u64>(&t_syscall_selector);
+        regs[18] = th->wow_fs_sel;
+        pn_enter(regs);
+    }
+    restore_host_fs();
+    t_syscall_selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+#else
     u64 sp = align_down(ctx.Sp - sizeof(Context), 16);
     std::memcpy(gp<void>(sp), &ctx, sizeof(Context));
     if (sigsetjmp(th->exit_jmp, 1) == 0) {
@@ -1030,7 +1494,7 @@ u64 next_client_id() {
         regs[32] = g_ntdll.LdrInitializeThunk;
         pn_enter(regs);
     }
-    // NtTerminateThread jumped back here.
+#endif    // NtTerminateThread jumped back here.
     if (th->win32) win32k::thread_gone(static_cast<u32>(th->tid));
     power_thread_gone(*th);
     unregister_thread(th);
@@ -1138,12 +1602,25 @@ NTSTATUS create_thread(u64 start, u64 param, bool suspended, u64 reserve, u64 co
     update_control(*th);
     std::memset(&si.ctx, 0, sizeof(Context));
     si.ctx.ContextFlags = CONTEXT_FULL;
+#if defined(__x86_64__)
+    si.ctx.Rip = g_ntdll.RtlUserThreadStart;
+    si.ctx.Rcx = start;
+    si.ctx.Rdx = param;
+    si.ctx.Rsp = th->stack_base - 0x28;
+    si.ctx.SegCs = 0x33;
+    si.ctx.SegSs = 0x2B;
+    si.ctx.EFlags = 0x202;
+    si.ctx.MxCsr = 0x1F80;
+    si.ctx.FltSave.ControlWord = 0x027F;
+    si.ctx.FltSave.MxCsr = 0x1F80;
+#else
     si.ctx.Pc = g_ntdll.RtlUserThreadStart;
     si.ctx.X[0] = start;
     si.ctx.X[1] = param;
     si.ctx.X[18] = th->teb;
     si.ctx.Sp = th->stack_base;
     si.ctx.Fpcr = 0;
+#endif
     si.suspended = suspended;
     th->first = si.ctx;
     th->started = false;

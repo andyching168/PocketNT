@@ -23,6 +23,12 @@
 #include "thread.hpp"
 #include "vm.hpp"
 
+#if defined(__x86_64__)
+namespace pn {
+void debug_image_mapped(const std::string&, u64) {}
+bool debug_breakpoint(ucontext_t*) { return false; }
+}  // namespace pn
+#else
 namespace pn {
 
 namespace {
@@ -215,3 +221,4 @@ bool debug_breakpoint(ucontext_t* uc) {
 }
 
 }  // namespace pn
+#endif

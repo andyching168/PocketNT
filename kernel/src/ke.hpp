@@ -67,6 +67,7 @@ struct Cell {
     sstring nt_path;
     std::basic_string<char, std::char_traits<char>, win32k::ShmAlloc<char>> host_path;
     // processes
+    u64 image_dev = 0, image_ino = 0;  // identity of the mapped executable at startup
     u32 exit_status = st::PENDING;
     u64 pid = 0, parent = 0, peb = 0, params = 0, main_tid = 0;
     i32 host_pid = 0;

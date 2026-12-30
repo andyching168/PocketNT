@@ -184,11 +184,11 @@ NTSYS(NtGdiGetTextCharsetInfo) {
     return sets[0];
 }
 
-// NtGdiGetCharSet(hdc, *codepage) -> charset
+// NtGdiGetCharSet(hdc) -> charset (on some builds arg1 is not a pointer; guard before writing)
 NTSYS(NtGdiGetCharSet) {
     auto f = font_of(c);
     u8 cs = f ? font_charsets(*f->file)[0] : 0;
-    if (c.arg(1)) *gp<u32>(c.arg(1)) = cs == 134 ? 936 : 1252;
+    if (c.arg(1) && AddressSpace::get().writable(c.arg(1), 4)) *gp<u32>(c.arg(1)) = cs == 134 ? 936 : 1252;
     return cs;
 }
 

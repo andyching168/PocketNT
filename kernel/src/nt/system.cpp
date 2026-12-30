@@ -198,11 +198,16 @@ static std::vector<Cache> caches(u32 n) {
 
 // CACHE_DESCRIPTOR, with which CACHE_RELATIONSHIP begins too: {Level, Associativity, LineSize:16, Size, Type}
 static void put_cache(u64 at, const Cache& cache) {
+#if defined(__x86_64__)
+    u16 line_size = 64;
+#else
     u64 ctr;
     __asm__("mrs %0, ctr_el0" : "=r"(ctr));
+    u16 line_size = static_cast<u16>(4u << (cache.type == 1 ? ctr & 15 : ctr >> 16 & 15));
+#endif
     *gp<u8>(at) = cache.level;
     *gp<u8>(at + 1) = cache.ways;
-    *gp<u16>(at + 2) = static_cast<u16>(4u << (cache.type == 1 ? ctr & 15 : ctr >> 16 & 15));
+    *gp<u16>(at + 2) = line_size;
     *gp<u32>(at + 4) = cache.size;
     *gp<u32>(at + 8) = cache.type;
 }
@@ -218,6 +223,13 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
         }
         case 0x01:    // SystemProcessorInformation
         case 0x3F: {  // SystemEmulationProcessorInformation
+#if defined(__x86_64__)
+            struct {
+                u16 Architecture, Level, Revision, MaximumProcessors;
+                u32 FeatureBits;
+            } p{9, 6, 0x8E0C, static_cast<u16>(g_config.cpus), 0};
+            if (cls == 0x3F && g_wow) p.Architecture = 0;
+#else
             struct {
                 u16 Architecture, Level, Revision, MaximumProcessors;
                 u32 FeatureBits;
@@ -225,6 +237,7 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
             // x64 programs are to believe that the processor is one of theirs. Some installers take any other for 32-bit.
             if (cls == 0x3F && g_ec) p.Architecture = 9;
             if (cls == 0x3F && g_wow) p.Architecture = 0;
+#endif
             return put_fixed(buf, len, ret, p);
         }
         case 0x02: {  // SystemPerformanceInformation: zeros with plausible memory counts
@@ -414,8 +427,13 @@ NTSYS(NtQuerySystemInformationEx) {
         if (const u64 h = c.arg(1) ? *gp<u64>(c.arg(1)) : 0; h && h != kCurrentProcess)
             if (auto o = handles().get(h); o && o->type == ObjType::Process && o.get() != &process())
                 wow = runs_x86(static_cast<Process*>(o.get())->image);
+#if defined(__x86_64__)
+        u32 all[4] = {wow ? 0x78664u : 0xF8664u}, n = 2;
+        if (x86_allowed()) all[1] = wow ? 0x1A014Cu : 0x12014Cu, n = 3;
+#else
         u32 all[4] = {wow ? 0x7AA64u : 0xFAA64u, 0x28664}, n = 3;
         if (x86_allowed()) all[2] = wow ? 0x1A014C : 0x12014C, n = 4;
+#endif
         if (ret) *ret = n * 4;
         if (len < n * 4) return st::BUFFER_TOO_SMALL;
         std::memset(gp<void>(buf), 0, std::min<u32>(len, 0x14));
@@ -1066,7 +1084,19 @@ NTSYS(NtRaiseHardError) {
         dump_state(c.uc, 0);
         // What was called before is still below the stack pointer: signed return addresses show where the error came from.
         std::string old;
-        u64 sp = c.uc->uc_mcontext.sp;
+        u64 sp = c.sp();
+#if defined(__x86_64__)
+        for (u64 sat = sp; sat < sp + 0x3000; sat += 8) {
+            if (!AddressSpace::get().readable(sat, 8)) break;
+            u64 v = *gp<u64>(sat);
+            if (v < 0x100000000ull || v > 0x7FFFFFFFFFFFull) continue;
+            auto sec = AddressSpace::get().section_at(v);
+            if (!sec || sec->img.entry_rva == 0) continue;
+            char b[24];
+            std::snprintf(b, sizeof b, " %llx", (unsigned long long)v);
+            old += b;
+        }
+#else
         for (u64 at = sp - 0x1800; at < sp; at += 8) {
             u64 v = *gp<u64>(at), plain = v & 0x7FFFFFFFFFull;
             if (v >> 39 == 0 || v >> 55 == 0x1FF || plain < 0x10000 || (plain & 3)) continue;
@@ -1074,6 +1104,7 @@ NTSYS(NtRaiseHardError) {
             std::snprintf(b, sizeof b, " %llx", (unsigned long long)plain);
             old += b;
         }
+#endif
         logf("  returned from:%s", old.c_str());
         log_recent_syscalls(400);
     }

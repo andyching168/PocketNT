@@ -274,7 +274,8 @@ void clipboard_set_image(const std::string& line) {
 
 bool clipboard_text(std::u16string& s) {
     ClipItem* i = source(13);
-    u64 obj = i && i->global ? handle_object(i->handle, TYPE_CLIPDATA) : 0;
+    if (!i || i->from_phone) return false;
+    u64 obj = i->global ? handle_object(i->handle, TYPE_CLIPDATA) : 0;
     if (!obj) return false;
     u64 n = *gp<u64>(obj + 8);
     if (i->format == 13) {
@@ -292,7 +293,7 @@ void clipboard_set_text(const std::u16string& s) {
     clip().owner = 0;
     auto* i = shm_new<ClipItem>();
     i->format = 13;
-    i->global = true;
+    i->global = i->from_phone = true;
     i->handle = mem_handle(s.c_str(), (s.size() + 1) * 2);
     put(i);
     announce();
@@ -321,6 +322,20 @@ NTSYS(NtUserCloseClipboard) {
     }
     k.open_thread = 0;
     k.open_window = 0;
+    // Materialize delayed-rendered text/image formats (e.g. Qt6 / OLE clipboard) so host.cpp can
+    // export them to the Linux Wayland clipboard without needing a Windows thread context.
+    if (k.changed && k.owner) {
+        if (Window* o = window(k.owner)) {
+            if (ClipItem* it = source(8); it && it->delayed) {
+                u32 f = it->format;
+                send_message(c, o, 0x305 /*WM_RENDERFORMAT*/, f, 0, 2000);
+            } else if (ClipItem* it = source(13); it && it->delayed) {
+                u32 f = it->format;
+                send_message(c, o, 0x305 /*WM_RENDERFORMAT*/, f, 0, 2000);
+            }
+        }
+        ++k.sequence;
+    }
     announce();
     return 1;
 }

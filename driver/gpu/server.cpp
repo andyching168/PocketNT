@@ -22,6 +22,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
+#include <csignal>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -2874,7 +2876,11 @@ void run(const Command* c) {
         if (head == tail) {
             // A little patience first: waking takes longer than most waits.
             for (int i = 0; i < 2000 && head == tail; ++i) {
+#if defined(__x86_64__)
+                asm volatile("pause");
+#else
                 asm volatile("yield");
+#endif
                 head = __atomic_load_n(&g_header->head, __ATOMIC_ACQUIRE);
             }
             while (head == tail) {

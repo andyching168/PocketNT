@@ -102,11 +102,15 @@ std::vector<Interface> interfaces() {
             n.name = i->ifa_name;
             n.index = if_nametoindex(i->ifa_name);
             n.up = i->ifa_flags & IFF_RUNNING;
-            n.type = i->ifa_flags & IFF_LOOPBACK ? 24 : n.name.starts_with("wlan") ? 71 : n.name.starts_with("rmnet") ? 243
+            n.type = i->ifa_flags & IFF_LOOPBACK ? 24 : n.name.starts_with("wl") ? 71 : n.name.starts_with("rmnet") ? 243
                      : n.name.starts_with("tun") ? 53 : 6;
             ifreq r{};
             std::strncpy(r.ifr_name, i->ifa_name, IFNAMSIZ - 1);
             if (ioctl(s, SIOCGIFMTU, &r) == 0) n.mtu = static_cast<u32>(r.ifr_mtu);
+            if (n.type != 24 && ioctl(s, SIOCGIFHWADDR, &r) == 0) {
+                std::memcpy(n.mac, r.ifr_hwaddr.sa_data, 6);
+                n.mac_len = 6;
+            }
             // {504E5400-0000-4000-8000-<index>}: the same every time
             u8 g[16] = {0x00, 0x54, 0x4E, 0x50, 0, 0, 0, 0x40, 0x80, 0, 0, 0, 0, 0, 0, 0};
             g[14] = static_cast<u8>(n.index >> 8), g[15] = static_cast<u8>(n.index);
@@ -197,6 +201,8 @@ void adapter_row(const Interface& i, Row& r) {  // the same interface for GetAda
     put_counted(dy, 0x14, shown_name(i));
     put<u32>(dy, 0x218, i.up ? 1 : 2);
     put<u32>(dy, 0x220, i.mtu);
+    put<u16>(dy, 0x224, i.mac_len);
+    if (i.mac_len) put_bytes(dy, 0x226, i.mac, i.mac_len);
     u64 speed = i.type == 24 ? 1073741824ull : 1000000000ull;
     put(dy, 0x270, speed);
     put(dy, 0x278, speed);

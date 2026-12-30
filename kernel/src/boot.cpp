@@ -7,7 +7,11 @@
 #include "spawn.hpp"
 
 #include <filesystem>
+#if defined(__x86_64__)
+#include <asm/ldt.h>
+#else
 #include <asm/hwcap.h>
+#endif
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -128,13 +132,31 @@ static void setup_kusd() {
 
     u8* k = g_kusd_rw;
     *reinterpret_cast<u32*>(k + kusd::TickCountMultiplier) = 0x0FA00000;
+#if defined(__x86_64__)
+    *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = IMAGE_FILE_MACHINE_AMD64;
+    *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = IMAGE_FILE_MACHINE_AMD64;
+#else
     *reinterpret_cast<u16*>(k + kusd::ImageNumberLow) = 0xAA64;
     *reinterpret_cast<u16*>(k + kusd::ImageNumberHigh) = 0xAA64;
+#endif
     const char16_t* root = u"C:\\Windows";
     std::memcpy(k + kusd::NtSystemRoot, root, 2 * std::char_traits<char16_t>::length(root));
     *reinterpret_cast<u32*>(k + kusd::NtBuildNumber) = g_config.build;
     *reinterpret_cast<u32*>(k + kusd::NtProductType) = 1;  // NtProductWinNt
     k[kusd::ProductTypeIsValid] = 1;
+#if defined(__x86_64__)
+    *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 9;  // PROCESSOR_ARCHITECTURE_AMD64
+    *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
+    *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
+    // Standard x86-64 PF_* feature flags (22 = PF_RDWRFSGSBASE_AVAILABLE).
+    for (int f : {2, 3, 6, 8, 9, 10, 12, 13, 14, 17, 22, 23, 28}) k[kusd::ProcessorFeatures + f] = 1;
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("ssse3")) k[kusd::ProcessorFeatures + 36] = 1;
+    if (__builtin_cpu_supports("sse4.1")) k[kusd::ProcessorFeatures + 37] = 1;
+    if (__builtin_cpu_supports("sse4.2")) k[kusd::ProcessorFeatures + 38] = 1;
+    if (__builtin_cpu_supports("avx")) k[kusd::ProcessorFeatures + 39] = 1;
+    if (__builtin_cpu_supports("avx2")) k[kusd::ProcessorFeatures + 40] = 1;
+#else
     *reinterpret_cast<u16*>(k + kusd::NativeProcessorArchitecture) = 12;  // PROCESSOR_ARCHITECTURE_ARM64
     *reinterpret_cast<u32*>(k + kusd::NtMajorVersion) = 10;
     *reinterpret_cast<u32*>(k + kusd::NtMinorVersion) = 0;
@@ -145,6 +167,7 @@ static void setup_kusd() {
     const struct { int flag; unsigned long needs; } optional[] = {
         {30, crypto}, {31, HWCAP_CRC32}, {34, HWCAP_ATOMICS}, {43, HWCAP_ASIMDDP}, {44, HWCAP_JSCVT}, {45, HWCAP_LRCPC}};
     for (auto& f : optional) k[kusd::ProcessorFeatures + f.flag] = (has & f.needs) == f.needs;
+#endif
     *reinterpret_cast<u32*>(k + kusd::SuiteMask) = 0x110;  // single user terminal server
     *reinterpret_cast<u32*>(k + kusd::ActiveConsoleId) = 1;
     // Spin-wait backoff divides by this; Windows measures it at boot.
@@ -283,7 +306,25 @@ static bool wow_thread(Thread* th, u64 reserve) {
     auto reg = [&](u32 at, u64 v) { *gp<u32>(ctx + at) = static_cast<u32>(v); };
     reg(0x0, 0x1003F);  // CONTEXT_ALL
     reg(0x1C, 0x27F), reg(0x24, 0xFFFF);            // FloatSave: control and tag words
+#if defined(__x86_64__)
+    {
+        static std::atomic<int> next_ldt{1};
+        int entry = next_ldt.fetch_add(1);
+        struct user_desc ud{};
+        ud.entry_number = static_cast<unsigned int>(entry);
+        ud.base_addr = static_cast<unsigned int>(w);
+        ud.limit = 0xFFF;
+        ud.seg_32bit = 1;
+        ud.contents = 0;  // MODIFY_LDT_CONTENTS_DATA
+        ud.useable = 1;
+        if (syscall(SYS_modify_ldt, 0x11, &ud, sizeof(ud)) != 0)
+            fatal("modify_ldt for WOW64 TEB32 failed: %s", strerror(errno));
+        th->wow_fs_sel = static_cast<u16>((entry << 3) | 7);
+    }
+    reg(0x8C, 0x2B), reg(0x90, th->wow_fs_sel), reg(0x94, 0x2B), reg(0x98, 0x2B);  // gs fs es ds
+#else
     reg(0x8C, 0x2B), reg(0x90, 0x53), reg(0x94, 0x2B), reg(0x98, 0x2B);  // gs fs es ds
+#endif
     reg(0xA4, th->param), reg(0xB0, th->start);     // ebx eax
     reg(0xB8, g_start32), reg(0xBC, 0x23), reg(0xC0, 0x202), reg(0xC4, sb + ss - 16), reg(0xC8, 0x2B);  // eip cs flags esp ss
     *gp<u16>(ctx + 0xCC) = 0x27F, *gp<u32>(ctx + 0xCC + 24) = 0x1F80;  // FXSAVE: control word, MXCSR
@@ -330,7 +371,11 @@ static void wow_process(u64 p, u64 pp) {
     put(0x10, q);
     const u64 info = w + 0x800;  // WOW64INFO: page size, flags of the processor and of the process, machines
     *gp<u32>(info) = kPage;
+#if defined(__x86_64__)
+    *gp<u16>(info + 0x10) = IMAGE_FILE_MACHINE_AMD64, *gp<u16>(info + 0x12) = IMAGE_FILE_MACHINE_I386;
+#else
     *gp<u16>(info + 0x10) = IMAGE_FILE_MACHINE_ARM64, *gp<u16>(info + 0x12) = IMAGE_FILE_MACHINE_I386;
+#endif
     // PS_SYSTEM_DLL_INIT_BLOCK
     const u64 block = g_ntdll.LdrSystemDllInitBlock;
     u64 b = align_down(block, kPage), n = 2 * kPage;
@@ -471,7 +516,11 @@ static std::vector<std::u16string> default_environment() {
         "OS=Windows_NT",
         "Path=",
         "PATHEXT=.COM;.EXE;.BAT;.CMD",
+#if defined(__x86_64__)
+        "PROCESSOR_ARCHITECTURE=AMD64",
+#else
         "PROCESSOR_ARCHITECTURE=ARM64",
+#endif
         "ProgramData=C:\\ProgramData",
         "ProgramFiles=C:\\Program Files",
         "ProgramFiles(x86)=C:\\Program Files (x86)",
@@ -836,13 +885,26 @@ static std::u16string fewer_processes(const std::u16string& image, const std::u1
 
     Context ctx{};
     ctx.ContextFlags = CONTEXT_FULL;
-    ctx.Pc = g_ntdll.RtlUserThreadStart;
     debug_image_mapped(narrow(exe->nt_path), eb);
     debug_image_mapped("ntdll.dll", nb);
+#if defined(__x86_64__)
+    ctx.Rip = g_ntdll.RtlUserThreadStart;
+    ctx.Rcx = eb + exe->img.entry_rva;
+    ctx.Rdx = th->param;
+    ctx.Rsp = th->stack_base - 0x28;
+    ctx.SegCs = 0x33;
+    ctx.SegSs = 0x2B;
+    ctx.EFlags = 0x202;
+    ctx.MxCsr = 0x1F80;
+    ctx.FltSave.ControlWord = 0x027F;
+    ctx.FltSave.MxCsr = 0x1F80;
+#else
+    ctx.Pc = g_ntdll.RtlUserThreadStart;
     ctx.X[0] = eb + exe->img.entry_rva;
     ctx.X[1] = th->param;
     ctx.X[18] = th->teb;
     ctx.Sp = th->stack_base;
+#endif
     PN_INFO("[boot] %s at %llx, ntdll at %llx, PEB %llx, TEB %llx", narrow(image_dos).c_str(), (unsigned long long)eb,
             (unsigned long long)nb, (unsigned long long)p, (unsigned long long)th->teb);
     // A child tells its parent where things are, then waits for NtResumeThread.

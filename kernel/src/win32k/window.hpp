@@ -477,6 +477,18 @@ struct Display {
     DisplayRequest requests[32];
     std::atomic<u32> said{0};      // `message` is for the display
     char message[4096];
+    std::atomic<u64> drag_hwnd{0}; // seamless view window requesting host move/resize
+    std::atomic<u32> drag_edge{0}; // 2 = move, 10..17 = HTLEFT..HTBOTTOMRIGHT
+    std::atomic<u32> tray_seq{0};
+    std::atomic<u32> tray_active{0};
+    std::atomic<u64> tray_hwnd{0};
+    std::atomic<u32> tray_uid{0};
+    std::atomic<u32> tray_cb_msg{0};
+    std::atomic<u32> tray_version{0};
+    char tray_tip[512];
+    std::atomic<u32> tray_info_seq{0};
+    char tray_info_title[256];
+    char tray_info_body[1024];
 };
 Display& display();
 // Draws the caret; r: the part of the frame being composed.

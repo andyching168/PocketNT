@@ -124,7 +124,7 @@ std::string numbers(char what, std::initializer_list<i32> v) {
 
 struct Client {
     int fd = -1;
-    bool known = false, gone = false, fresh = false;
+    bool known = false, gone = false, fresh = false, is_popup = false;
     u64 view = 0;
     i32 w = 0, h = 0;  // what it asks for
     bool hidden = false;
@@ -133,9 +133,11 @@ struct Client {
     int memory = -1;
     u8* frame = nullptr;
     i32 frame_w = 0, frame_h = 0;
+    i32 last_win_w = 0, last_win_h = 0;
     Rect caret, caret_in;
     DrawnCaret drawn;
-    bool closed = false, minimized = false;
+    bool closed = false, minimized = false, maximized = false, topmost = false;
+    std::map<u64, Rect> popups;
     i32 touch_x = -1, touch_y = -1;
     u32 touch = 0, shape = 1;
     i32 seen_x = -1, seen_y = -1;  // the pointer, as last told: where it is and which buttons are down
@@ -290,6 +292,88 @@ void lay_over(Window* w, const Rect& r0) {
     for (size_t i = kids.size(); i-- > 0;) lay_over(kids[i], r);
 }
 
+struct PreeditOverlay {
+    std::mutex mu;
+    u64 view = 0;
+    std::u16string text;
+    Rect caret;
+    Rect last_rect;
+} g_preedit;
+
+std::shared_ptr<FontInstance> preedit_font() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::string root;
+        for (size_t i = 0; i + 1 < g_args.size(); ++i)
+            if (g_args[i] == "--root") root = g_args[i + 1];
+        if (!root.empty()) {
+            add_fonts(root + "/Windows/Fonts/msjh.ttc");
+            add_fonts(root + "/Windows/Fonts/segoeui.ttf");
+        }
+    });
+    auto f = font_instance(u"Microsoft JhengHei", dp(-16), 400, false, false, false, 1);
+    if (!f) f = font_instance(u"Segoe UI", dp(-16), 400, false, false, false, 1);
+    return f;
+}
+
+Rect preedit_box_rect(const std::u16string& s, i32 sw, i32 sh, const Rect& caret, FontInstance** out_font = nullptr) {
+    auto f = preedit_font();
+    if (out_font) *out_font = f.get();
+    if (!f || s.empty()) return Rect{};
+    i32 tw = text_width(*f, s.data(), s.size());
+    i32 pad_x = dp(8), pad_y = dp(4);
+    i32 bw = std::max(tw + pad_x * 2, dp(28));
+    i32 bh = f->ascent + f->descent + pad_y * 2 + dp(2);
+    Input& in = input_state();
+    i32 bx, by;
+    if (!caret.empty() && caret.left >= 0 && caret.top >= 0 && caret.left < sw && caret.top < sh) {
+        // Place right next to the blinking text caret
+        bx = caret.right + dp(4);
+        by = caret.top + (caret.height() - bh) / 2;
+        if (bx + bw > sw - dp(4)) bx = std::max(dp(4), caret.left - bw - dp(4));
+    } else {
+        i32 anchor_x = in.click_at_x > 0 ? in.click_at_x : in.x;
+        i32 anchor_y = in.click_at_y > 0 ? in.click_at_y : in.y;
+        bx = anchor_x + dp(4);
+        by = anchor_y - bh - dp(6);
+        if (by < dp(4)) by = std::min(sh - bh - dp(4), anchor_y + dp(20));
+    }
+    bx = std::clamp(bx, dp(4), std::max(dp(4), sw - bw - dp(4)));
+    by = std::clamp(by, dp(4), std::max(dp(4), sh - bh - dp(4)));
+    return Rect{bx, by, bx + bw, by + bh};
+}
+
+void draw_preedit(u32* pixels, i32 sw, i32 sh, const Rect& dirty) {
+    std::u16string s;
+    Rect caret;
+    {
+        std::lock_guard lk(g_preedit.mu);
+        if (g_preedit.view != g_to.view) return;
+        s = g_preedit.text;
+        caret = g_preedit.caret;
+    }
+    if (s.empty()) return;
+    auto f = preedit_font();
+    if (!f) return;
+    Rect box = preedit_box_rect(s, sw, sh, caret);
+    if (intersect(box, dirty).empty()) return;
+    Painter p(pixels, sw, sh, dirty);
+    // Crisp white/light pill with green accent border and underlined composition text
+    p.fill(box, 0xFF06C755);
+    Rect inner{box.left + 1, box.top + 1, box.right - 1, box.bottom - 1};
+    p.fill(inner, 0xFFFDFEFE);
+    i32 pad_x = dp(8), pad_y = dp(4);
+    i32 tx = box.left + pad_x;
+    i32 ty = box.top + pad_y;
+    Rects saved = p.d.clips;
+    p.d.clips = intersect_with(p.d.clips, inner);
+    draw_text(p.d, *f, tx, ty + f->ascent, s.data(), s.size(), 0xFF111111);
+    p.d.clips = std::move(saved);
+    i32 tw = text_width(*f, s.data(), s.size());
+    i32 uy = ty + f->ascent + f->descent;
+    p.fill(Rect{tx, uy, std::min(tx + tw, inner.right - 2), uy + 2}, 0xFF06C755);
+}
+
 void compose(const Rect& dirty) {
     Rects left{dirty};
     struct Later { Window* w; Rects r; };
@@ -301,7 +385,8 @@ void compose(const Rect& dirty) {
             Rects mine = intersect_with(left, w->rect());
             if (mine.empty()) continue;
             if (w->has_shape) mine = intersect_all(mine, shifted(Rects(w->shape.begin(), w->shape.end()), w->rect().left, w->rect().top));
-            if ((w->layered & ~0x88 && !((w->layered & 7) == 2 && w->alpha == 255)) || see_through(w)) {
+            bool view_alpha_root = g_to.view && w->hwnd == g_to.view && (w->layered & 7) == 2;
+            if (!view_alpha_root && ((w->layered & ~0x88 && !((w->layered & 7) == 2 && w->alpha == 255)) || see_through(w))) {
                 later.push_back({w, mine});
                 continue;
             }
@@ -325,7 +410,31 @@ void compose(const Rect& dirty) {
             blend_window(later[i].w, r);
             if (later[i].w->overlays) lay_over(later[i].w, r);
         }
-    if (ready()) draw_caret(frame_pixels(), g_to.w, g_to.h, dirty);
+    if (ready()) {
+        draw_caret(frame_pixels(), g_to.w, g_to.h, dirty);
+        draw_preedit(frame_pixels(), g_to.w, g_to.h, dirty);
+    }
+    if (g_to.view) {
+        u8 alpha = 255;
+        if (ready()) {
+            if (Window* vw = window(g_to.view); vw && (vw->layered & 7) == 2) alpha = vw->alpha;
+        }
+        for (i32 y = dirty.top; y < dirty.bottom; ++y) {
+            u32* row = frame_pixels() + size_t(y) * g_to.w;
+            if (alpha == 255) {
+                for (i32 x = dirty.left; x < dirty.right; ++x) row[x] |= 0xFF000000u;
+            } else {
+                const u32 a = alpha;
+                for (i32 x = dirty.left; x < dirty.right; ++x) {
+                    u32 px = row[x];
+                    u32 r = (((px >> 16) & 0xFF) * a + 127) / 255;
+                    u32 g = (((px >> 8) & 0xFF) * a + 127) / 255;
+                    u32 b = ((px & 0xFF) * a + 127) / 255;
+                    row[x] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
 }
 
 void write_bmp(const std::string& path) {
@@ -376,6 +485,7 @@ struct Outside {
         sstring title;
     };
     u32 clip = 0;
+    u32 tray_seq = 0, tray_info_seq = 0;
     i32 count = -1;
     bool records = false, shell = false;
     std::map<u64, Known> windows;
@@ -399,7 +509,9 @@ struct Outside {
                 if (program.starts_with(u"\\??\\")) program.erase(0, 4);
                 for (char16_t& ch : title)
                     if (ch < 0x20) ch = u' ';
-                out.push_back(numbers('l', {static_cast<i32>(w->hwnd), k.minimized}) + "\t" + cp_from_utf16(65001, program) + "\t" + cp_from_utf16(65001, title));
+                const i32 ww = std::max(1, w->rect().width()), wh = std::max(1, w->rect().height());
+                const i32 resizable = (w->style() & WS_THICKFRAME) ? 1 : 0;
+                out.push_back(numbers('l', {static_cast<i32>(w->hwnd), k.minimized, ww, wh, resizable}) + "\t" + cp_from_utf16(65001, program) + "\t" + cp_from_utf16(65001, title));
             }
             now.emplace(w->hwnd, std::move(k));
         }
@@ -418,6 +530,19 @@ struct Outside {
             records = true;
             out.push_back(numbers('a', {1}));
         }
+        if (display().tray_active.load() && !window(display().tray_hwnd.load())) {
+            display().tray_active.store(0);
+            display().tray_seq.fetch_add(1);
+        }
+        if (u32 ts = display().tray_seq.load(); ts != tray_seq) {
+            tray_seq = ts;
+            if (display().tray_active.load()) out.push_back(std::string("Y 1\t") + display().tray_tip);
+            else out.push_back("Y 0");
+        }
+        if (u32 is = display().tray_info_seq.load(); is != tray_info_seq) {
+            tray_info_seq = is;
+            out.push_back(std::string("N ") + display().tray_info_title + "\t" + display().tray_info_body);
+        }
     }
 };
 
@@ -434,6 +559,43 @@ void look_at(Client& c, std::vector<std::string>& out) {
         const bool minimized = (w->style() & WS_MINIMIZE) != 0;
         if (minimized && !c.minimized) out.push_back("m");
         c.minimized = minimized;
+        const bool maximized = (w->style() & WS_MAXIMIZE) != 0;
+        if (maximized != c.maximized) {
+            c.maximized = maximized;
+            out.push_back(numbers('X', {maximized ? 1 : 0}));
+        }
+        const bool topmost = (w->exstyle() & WS_EX_TOPMOST) != 0;
+        if (topmost != c.topmost) {
+            c.topmost = topmost;
+            out.push_back(numbers('T', {topmost ? 1 : 0}));
+        }
+        if (display().drag_hwnd.load(std::memory_order_acquire) == c.view) {
+            u32 edge = display().drag_edge.exchange(0, std::memory_order_relaxed);
+            display().drag_hwnd.store(0, std::memory_order_release);
+            if (edge == 2) out.push_back("M");
+            else if (edge >= 10 && edge <= 17) out.push_back(numbers('R', {static_cast<i32>(edge)}));
+        }
+        // Report owned popup/menu windows that overflow this view so Wayland can show them as xdg_popup.
+        if (!c.is_popup) {
+            std::map<u64, Rect> cur_popups;
+            for (Window* pw = desktop()->first_child(); pw; pw = pw->next()) {
+                if (pw->hwnd == c.view || !pw->visible() || !pw->surf || pw->destroying) continue;
+                if (view_of(pw) != c.view) continue;
+                if (pw->exstyle() & WS_EX_TRANSPARENT) continue;
+                Rect pr = pw->rect();
+                if (pr.width() < 32 || pr.height() < 24) continue;
+                bool overflows = pr.left < 0 || pr.top < 0 || pr.right > c.frame_w || pr.bottom > c.frame_h;
+                if (!overflows && !c.popups.contains(pw->hwnd)) continue;
+                cur_popups[pw->hwnd] = pr;
+                auto it = c.popups.find(pw->hwnd);
+                if (it == c.popups.end() || std::memcmp(&it->second, &pr, sizeof pr) != 0) {
+                    out.push_back(numbers('P', {static_cast<i32>(pw->hwnd), pr.left, pr.top, pr.width(), pr.height()}));
+                }
+            }
+            for (auto& [ph, _] : c.popups)
+                if (!cur_popups.contains(ph)) out.push_back(numbers('Q', {static_cast<i32>(ph)}));
+            c.popups = std::move(cur_popups);
+        }
     }
     Rect k, in;
     if (!caret_position(k, &in)) {
@@ -503,9 +665,9 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
         return;
     }
     for (auto& c : before)  // a view that ended: its window is on the desktop again
-        if (c->gone && c->view)
+        if (c->gone && c->view && !c->is_popup)
             if (Window* w = window(c->view);
-                w && std::none_of(all.begin(), all.end(), [&](auto& o) { return o->view == c->view; }))
+                w && std::none_of(all.begin(), all.end(), [&](auto& o) { return o->view == c->view && !o->is_popup; }))
                 set_view(w, 0, 0);
     before = all;
     i32 sw = 0, sh = 0;
@@ -513,11 +675,45 @@ void arrange(std::vector<std::shared_ptr<Client>>& all) {
         if (!c->known) continue;
         if (!c->view) {
             if (c->hidden || c->w <= 0) continue;
+        } else if (c->is_popup) {
+            if (Window* w = window(c->view); w && w->visible() && !w->destroying) {
+                const i32 vw = std::clamp(w->rect().width(), 1, kScreenMost);
+                const i32 vh = std::clamp(w->rect().height(), 1, kScreenMost);
+                if (vw != c->frame_w || vh != c->frame_h || !c->frame) {
+                    if (c->frame) munmap(c->frame, kFrameHeader + size_t(c->frame_w) * c->frame_h * 4);
+                    if (c->memory >= 0) ::close(c->memory);
+                    const size_t size = kFrameHeader + size_t(vw) * vh * 4;
+                    c->memory = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-popup", 1 /*MFD_CLOEXEC*/));
+                    c->frame = nullptr;
+                    c->frame_w = vw;
+                    c->frame_h = vh;
+                    if (c->memory < 0 || ftruncate(c->memory, static_cast<off_t>(size)) != 0) continue;
+                    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, c->memory, 0);
+                    if (p == MAP_FAILED) continue;
+                    c->frame = static_cast<u8*>(p);
+                    c->fresh = true;
+                }
+                sw = std::max(sw, w->rect().right);
+                sh = std::max(sh, w->rect().bottom);
+            }
+            continue;
         } else if (Window* w = window(c->view)) {
+            const i32 rw = w->rect().width(), rh = w->rect().height();
+            const bool normal = !(w->style() & (WS_MINIMIZE | WS_MAXIMIZE));
+            if (normal && c->last_win_w > 0 && (rw != c->last_win_w || rh != c->last_win_h) && (rw != c->w || rh != c->h) && rw >= 200 && rh >= 200) {
+                // Program resized its own window (e.g. LINE expand/collapse chat pane)
+                c->w = std::clamp(rw, 200, kScreenMost);
+                c->h = std::clamp(rh, 200, kScreenMost);
+                c->last_win_w = rw;
+                c->last_win_h = rh;
+            } else if (rw == c->w && rh == c->h) {
+                c->last_win_w = rw;
+                c->last_win_h = rh;
+            }
             // One that cannot be sized may need more.
             const bool fixed = !(w->style() & (WS_THICKFRAME | WS_MINIMIZE));
-            const i32 vw = std::min(kScreenMost, std::max(c->w, fixed ? w->rect().width() : 0));
-            const i32 vh = std::min(kScreenMost, std::max(c->h, fixed ? w->rect().height() : 0));
+            const i32 vw = std::min(kScreenMost, std::max(c->w, fixed ? rw : 0));
+            const i32 vh = std::min(kScreenMost, std::max(c->h, fixed ? rh : 0));
             if (vw <= 0 || vh <= 0) continue;
             if (vw != c->frame_w || vh != c->frame_h || !c->frame) {
                 if (c->frame) munmap(c->frame, kFrameHeader + size_t(c->frame_w) * c->frame_h * 4);
@@ -683,10 +879,37 @@ i64 now_us() {
             UserGuard g;
             arrange(all);
             std::swap(dirty, display().dirty);
+            Rect raw_dirty = dirty;
             dirty = intersect(dirty, Rect{0, 0, g_w, g_h});
             // Views first, then the screen: it is not composed while nobody looks.
             for (auto& c : all) {
                 if (!c->known) continue;
+                if (c->is_popup && c->view && c->frame) {
+                    if (Window* pw = window(c->view); pw && pw->visible() && pw->surf && !pw->destroying) {
+                        Rect pr = pw->rect();
+                        Rect part = intersect(raw_dirty, pr);
+                        if (!part.empty()) {
+                            const i32 pw_w = std::min(c->frame_w, pr.width());
+                            const i32 pw_h = std::min(c->frame_h, pr.height());
+                            const i32 x0 = std::max(0, part.left - pr.left);
+                            const i32 y0 = std::max(0, part.top - pr.top);
+                            const i32 x1 = std::min(pw_w, part.right - pr.left);
+                            const i32 y1 = std::min(pw_h, part.bottom - pr.top);
+                            const u32* src = pw->surf;
+                            u32* dst = reinterpret_cast<u32*>(c->frame + kFrameHeader);
+                            const i32 sw_surf = pw->surf_w, sh_surf = pw->surf_h;
+                            for (i32 y = y0; y < std::min(y1, sh_surf); ++y) {
+                                i32 row_x1 = std::min(x1, sw_surf);
+                                u32* drow = dst + size_t(y) * c->frame_w;
+                                const u32* srow = src + size_t(y) * sw_surf;
+                                for (i32 x = x0; x < row_x1; ++x) drow[x] = srow[x] | 0xFF000000u;
+                            }
+                            own[c.get()].push_back(numbers('d', {x0, y0, x1 - x0, y1 - y0}));
+                        }
+                    }
+                    look_at(*c, own[c.get()]);
+                    continue;
+                }
                 Rect part = c->view ? intersect(dirty, Rect{0, 0, c->frame_w, c->frame_h}) : dirty;
                 if (c->view && c->frame && !part.empty()) {
                     g_to = {reinterpret_cast<u32*>(c->frame + kFrameHeader), c->frame_w, c->frame_h, c->view};
@@ -863,6 +1086,22 @@ void take_line(const std::string& line, Client* from = nullptr) {
         run_program(line);
         return;
     }
+    if (line[0] == 'P' && from) {
+        unsigned long long hwnd = 0;
+        i32 w = 0, h = 0;
+        if (std::sscanf(line.c_str() + 1, "%llu %d %d", &hwnd, &w, &h) == 3 && hwnd) {
+            {
+                std::lock_guard lk(g_clients_mu);
+                from->is_popup = true;
+                from->view = hwnd;
+                from->w = std::clamp(w, 1, kScreenMost);
+                from->h = std::clamp(h, 1, kScreenMost);
+                from->known = from->fresh = true;
+            }
+            display().ev.notify_all();
+        }
+        return;
+    }
     if (line[0] == 'z' || line[0] == 'v') {
         if (!from) {  // for tests
             i32 w = 0, h = 0;
@@ -878,8 +1117,12 @@ void take_line(const std::string& line, Client* from = nullptr) {
             std::lock_guard lk(g_clients_mu);
             from->hidden = w <= 0 || h <= 0;
             if (!from->hidden) {
-                from->w = std::clamp(w, 200, kScreenMost);
-                from->h = std::clamp(h, 200, kScreenMost);
+                const i32 min_w = hwnd ? 60 : 200;
+                const i32 min_h = hwnd ? 40 : 200;
+                from->w = std::clamp(w, min_w, kScreenMost);
+                from->h = std::clamp(h, min_h, kScreenMost);
+                from->last_win_w = 0;
+                from->last_win_h = 0;
             }
             from->view = hwnd;
             if (!from->known) from->known = from->fresh = true;
@@ -912,6 +1155,45 @@ void take_line(const std::string& line, Client* from = nullptr) {
         std::swap(held, g_held_clip);
     }
     if (!held.empty() && line[0] != 'p' && line[0] != 'I') input_line(held);
+    if (line[0] == 'u') {
+        UserGuard g;
+        std::u16string s = line.size() > 2 ? cp_to_utf16(65001, line.substr(2)) : std::u16string{};
+        u64 view = from ? from->view : 0;
+        i32 sw = (from && from->frame_w > 0) ? from->frame_w : g_w;
+        i32 sh = (from && from->frame_h > 0) ? from->frame_h : g_h;
+        Rect caret;
+        if (!caret_position(caret, nullptr) && from) caret = from->caret;
+        Rect old_r, new_r;
+        {
+            std::lock_guard lk(g_preedit.mu);
+            old_r = g_preedit.last_rect;
+            g_preedit.view = view;
+            g_preedit.text = s;
+            g_preedit.caret = caret;
+            new_r = s.empty() ? Rect{} : preedit_box_rect(s, sw, sh, caret);
+            g_preedit.last_rect = new_r;
+        }
+        Rect inv = unite(old_r, new_r);
+        if (!inv.empty()) {
+            display().dirty = unite(display().dirty, inv);
+            display().ev.notify_all();
+        }
+        return;
+    }
+    if (line[0] == 'X') {
+        unsigned long long hwnd = 0;
+        int want_max = 0;
+        if (std::sscanf(line.c_str() + 1, "%llu %d", &hwnd, &want_max) == 2 && hwnd) {
+            UserGuard g;
+            if (Window* w = window(hwnd)) {
+                const bool is_max = (w->style() & WS_MAXIMIZE) != 0;
+                if (from) from->maximized = (want_max != 0);
+                if (is_max != (want_max != 0))
+                    post_message(w, 0x112 /*WM_SYSCOMMAND*/, want_max ? 0xF030 /*SC_MAXIMIZE*/ : 0xF120 /*SC_RESTORE*/, 0);
+            }
+        }
+        return;
+    }
     if (line[0] == 'x') {
         UserGuard g;
         if (Window* w = window(std::strtoull(line.c_str() + 1, nullptr, 10))) post_message(w, 0x112 /*WM_SYSCOMMAND*/, 0xF060 /*SC_CLOSE*/, 0);

@@ -1,5 +1,18 @@
 #include "oldcpu.hpp"
 
+#if defined(__x86_64__)
+namespace pn {
+bool old_cpu() { return false; }
+unsigned long processor_features() { return 0; }
+bool run_atomic(ucontext_t*) { return false; }
+bool atomic_only_reads(u32) { return false; }
+bool no_atomics() { return false; }
+std::vector<u32> replace_atomics(u8*, u32, const std::vector<std::pair<u32, u32>>&, const std::vector<u32>&, u32) { return {}; }
+void pieces_mapped(u64, u64) {}
+void pieces_unmapped(u64) {}
+void leave_piece(ucontext_t*) {}
+}  // namespace pn
+#else
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
 
@@ -454,3 +467,4 @@ void leave_piece(ucontext_t* uc) {
 }
 
 }  // namespace pn
+#endif

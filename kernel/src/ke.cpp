@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -910,6 +911,9 @@ bool call(i32 host_pid, Message& in, Message& out) {
 }
 
 void start() {
+    struct stat image_stat{};
+    auto image = AddressSpace::get().section_at(process().image_base);
+    const bool have_image = image && fstat(image->fd, &image_stat) == 0;
     {
         Guard g;
         Cell* c = state().slots[g_slot].process;
@@ -920,6 +924,10 @@ void start() {
         c->nt_path = sstr(p.image_path);
         c->command_line = sstr(p.command_line);
         c->info = p.image;
+        if (have_image) {
+            c->image_dev = image_stat.st_dev;
+            c->image_ino = image_stat.st_ino;
+        }
         c->token = token_state(process_token().get());
         c->protection = p.protection;
     }

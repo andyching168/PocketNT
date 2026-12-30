@@ -34,9 +34,15 @@ constexpr const char16_t* kClasses[] = {
 };
 constexpr char16_t kVersion[] = u"6.0.26100.4202!";
 constexpr char16_t kDll[] = u"comctl32.dll";
+#if defined(__x86_64__)
+constexpr char16_t kIdentity[] =
+    u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"amd64\","
+    u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.26100.4202\"";
+#else
 constexpr char16_t kIdentity[] =
     u"Microsoft.Windows.Common-Controls,language=\"*\",processorArchitecture=\"arm64\","
     u"publicKeyToken=\"6595b64144ccf1df\",type=\"win32\",version=\"6.0.26100.4202\"";
+#endif
 
 struct Blob {
     std::vector<u8> b;

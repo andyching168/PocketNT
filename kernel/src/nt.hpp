@@ -155,6 +155,65 @@ struct ClientId {
     u64 UniqueThread;
 };
 
+#if defined(__x86_64__)
+// AMD64 CONTEXT (winnt.h).
+constexpr u32 CONTEXT_AMD64 = 0x00100000;
+constexpr u32 CONTEXT_CONTROL = CONTEXT_AMD64 | 0x1;
+constexpr u32 CONTEXT_INTEGER = CONTEXT_AMD64 | 0x2;
+constexpr u32 CONTEXT_SEGMENTS = CONTEXT_AMD64 | 0x4;
+constexpr u32 CONTEXT_FLOATING_POINT = CONTEXT_AMD64 | 0x8;
+constexpr u32 CONTEXT_DEBUG_REGISTERS = CONTEXT_AMD64 | 0x10;
+constexpr u32 CONTEXT_FULL = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+
+struct alignas(16) M128A {
+    u64 lo, hi;
+};
+
+struct alignas(16) XSaveFormat {
+    u16 ControlWord;
+    u16 StatusWord;
+    u8 TagWord;
+    u8 Reserved1;
+    u16 ErrorOpcode;
+    u32 ErrorOffset;
+    u16 ErrorSelector;
+    u16 Reserved2;
+    u32 DataOffset;
+    u16 DataSelector;
+    u16 Reserved3;
+    u32 MxCsr;
+    u32 MxCsr_Mask;
+    M128A FloatRegisters[8];
+    M128A XmmRegisters[16];
+    u8 Reserved4[96];
+};
+static_assert(sizeof(XSaveFormat) == 0x200);
+
+struct alignas(16) Context {
+    u64 P1Home, P2Home, P3Home, P4Home, P5Home, P6Home;
+    u32 ContextFlags;
+    u32 MxCsr;
+    u16 SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
+    u32 EFlags;
+    u64 Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    u64 Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi;
+    u64 R8, R9, R10, R11, R12, R13, R14, R15;
+    u64 Rip;
+    XSaveFormat FltSave;
+    M128A VectorRegister[26];
+    u64 VectorControl;
+    u64 DebugControl;
+    u64 LastBranchToRip;
+    u64 LastBranchFromRip;
+    u64 LastExceptionToRip;
+    u64 LastExceptionFromRip;
+};
+static_assert(offsetof(Context, ContextFlags) == 0x30);
+static_assert(offsetof(Context, Rax) == 0x78);
+static_assert(offsetof(Context, Rip) == 0xF8);
+static_assert(offsetof(Context, FltSave) == 0x100);
+static_assert(sizeof(Context) == 0x4D0);
+#else
 // ARM64 CONTEXT (winnt.h).
 constexpr u32 CONTEXT_ARM64 = 0x00400000;
 constexpr u32 CONTEXT_CONTROL = CONTEXT_ARM64 | 0x1;
@@ -183,6 +242,7 @@ static_assert(offsetof(Context, Sp) == 0x100);
 static_assert(offsetof(Context, V) == 0x110);
 static_assert(offsetof(Context, Fpcr) == 0x310);
 static_assert(sizeof(Context) == 0x390);
+#endif
 
 constexpr u32 EXCEPTION_MAXIMUM_PARAMETERS = 15;
 struct ExceptionRecord {

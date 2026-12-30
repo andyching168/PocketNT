@@ -607,6 +607,20 @@ void build_hardware(RegNode& machine) {
     RegNode& hw = ensure(machine, u"HARDWARE", true);
     RegNode& desc = ensure(hw, u"DESCRIPTION", true);
     RegNode& sys = ensure(desc, u"System", true);
+#if defined(__x86_64__)
+    set_sz(sys, u"Identifier", u"AT/AT COMPATIBLE");
+    RegNode& bios = ensure(sys, u"BIOS", true);
+    set_sz(bios, u"SystemManufacturer", u"PocketNT");
+    set_sz(bios, u"SystemProductName", u"Linux x86_64");
+    RegNode& cp = ensure(sys, u"CentralProcessor", true);
+    for (u32 i = 0; i < g_config.cpus; ++i) {
+        RegNode& c = ensure(cp, widen(std::to_string(i)), true);
+        set_sz(c, u"ProcessorNameString", u"x86-64 Processor");
+        set_sz(c, u"Identifier", u"Intel64 Family 6 Model 142 Stepping 12");
+        set_sz(c, u"VendorIdentifier", u"GenuineIntel");
+        set_dword(c, u"~MHz", 2000);
+    }
+#else
     set_sz(sys, u"Identifier", u"ARM64 Family 8 Model 0 Revision 0");
     RegNode& bios = ensure(sys, u"BIOS", true);
     set_sz(bios, u"SystemManufacturer", u"PocketNT");
@@ -661,6 +675,7 @@ void build_hardware(RegNode& machine) {
         PN_ID(u"CP 403F", "S3_0_C0_C7_7")
 #undef PN_ID
     }
+#endif
     ensure(sys, u"FloatingPointProcessor", true);
     ensure(hw, u"DEVICEMAP", true);
     ensure(hw, u"RESOURCEMAP", true);
@@ -1408,12 +1423,37 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     }
     to_android(ensure(*classes, u"mailto", false), u"open", u"open", nullptr);
     set_sz(ensure(*classes, u"mailto", false), u"URL Protocol", u"");
-    // The web's pages go to Edge, to another browser that is there, or to Android's. The image has nothing for them.
+    // The web's pages go to the host browser (via pntshell.exe open "%1", intercepted in spawn.cpp).
     for (const char16_t* scheme : {u"http", u"https"}) {
         set_sz(ensure(*classes, scheme, false), u"URL Protocol", u"");
         RegNode& verb = ensure(ensure(ensure(*classes, scheme, false), u"shell", false), u"open", false);
-        const std::u16string now = sz_of(ensure(verb, u"command", false), u"");
-        if (now.empty() || !program_there(now)) command(verb, u"open");
+        drop_key(verb, u"ddeexec");
+        command(verb, u"open");
+    }
+    // Windows 11 26H2 falls back to AllProtocols\shell\openas (OpenWith.exe) when UserChoice is absent.
+    {
+        RegNode& ap_shell = ensure(ensure(*classes, u"AllProtocols", false), u"shell", false);
+        set_sz(ap_shell, u"", u"open");
+        command(ensure(ap_shell, u"open", false), u"open");
+        command(ensure(ap_shell, u"openas", false), u"open");
+    }
+    if (RegNode* edge_htm = reg_child(*classes, u"MSEdgeHTM")) {
+        RegNode& verb = ensure(ensure(*edge_htm, u"shell", false), u"open", false);
+        drop_key(verb, u"ddeexec");
+        command(verb, u"open");
+    }
+    if (person) {
+        RegNode* ua = person.get();
+        for (const char16_t* k : {u"Software", u"Microsoft", u"Windows", u"Shell", u"Associations", u"UrlAssociations"})
+            ua = ua ? reg_child(*ua, k) : nullptr;
+        if (ua) {
+            for (const char16_t* scheme : {u"http", u"https"}) {
+                if (RegNode* sc = reg_child(*ua, scheme)) {
+                    drop_key(*sc, u"UserChoice");
+                    drop_key(*sc, u"UserChoiceLatest");
+                }
+            }
+        }
     }
 
     // The image's own name is the one of the machine it was made on.
@@ -1488,7 +1528,11 @@ void registry_init(const std::string& root, const std::u16string& user_sid) {
     RegNode* vars = system.get();
     for (const std::u16string& k : {widen(set), std::u16string(u"Control"), std::u16string(u"Session Manager"), std::u16string(u"Environment")})
         vars = &ensure(*vars, k, false);
+#if defined(__x86_64__)
+    set_sz(*vars, u"PROCESSOR_ARCHITECTURE", u"AMD64");
+#else
     set_sz(*vars, u"PROCESSOR_ARCHITECTURE", u"ARM64");
+#endif
     set_sz(*vars, u"NUMBER_OF_PROCESSORS", widen(std::to_string(g_config.cpus)));
 
     // The name server that answers with Android's resolver (nt/dns.cpp).

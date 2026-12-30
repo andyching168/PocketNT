@@ -139,6 +139,59 @@ static u64 screen_point(i32 x, i32 y) { return u64(u32(x) & 0xFFFF) | (u64(u32(y
 
 u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
     switch (msg) {
+    case 0x4A: {  // WM_COPYDATA: handle Shell_NotifyIconW on our server-side Shell_TrayWnd
+        if (!w->server_proc || !w->cls || str(w->cls->name) != u"Shell_TrayWnd" || !lp) return 0;
+        u64 dwData = *gp<u64>(lp);
+        u32 cbData = *gp<u32>(lp + 8);
+        u64 lpData = *gp<u64>(lp + 16);
+        if (dwData != 1 || !lpData || cbData < 36) return 0;
+        u32 sig = *gp<u32>(lpData);
+        if (sig != 0x34753423u) return 0;
+        u32 nim = *gp<u32>(lpData + 4);
+        u32 nid_hwnd = *gp<u32>(lpData + 12);
+        u32 nid_uid = *gp<u32>(lpData + 16);
+        u32 nid_flags = *gp<u32>(lpData + 20);
+        u32 nid_cb = *gp<u32>(lpData + 24);
+        auto read_u16 = [](u64 addr, size_t max_chars) -> std::string {
+            const char16_t* p = gp<char16_t>(addr);
+            size_t len = 0;
+            while (len < max_chars && p[len]) ++len;
+            std::string s = cp_from_utf16(65001, std::u16string(p, len));
+            for (char& ch : s) if (ch == '\t' || ch == '\r' || ch == '\n') ch = ' ';
+            return s;
+        };
+        Display& d = display();
+        if (nim == 0 || nim == 1) {  // NIM_ADD / NIM_MODIFY
+            d.tray_hwnd.store(nid_hwnd);
+            d.tray_uid.store(nid_uid);
+            if (nid_flags & 1) d.tray_cb_msg.store(nid_cb);  // NIF_MESSAGE
+            if ((nid_flags & 4) && cbData >= 32 + 256) {     // NIF_TIP
+                std::string tip = read_u16(lpData + 32, 128);
+                std::snprintf(d.tray_tip, sizeof(d.tray_tip), "%s", tip.c_str());
+            }
+            if ((nid_flags & 0x10) && cbData >= 812 + 128) {  // NIF_INFO
+                std::string body = read_u16(lpData + 296, 256);
+                std::string title = read_u16(lpData + 812, 64);
+                if (!body.empty() || !title.empty()) {
+                    std::snprintf(d.tray_info_title, sizeof(d.tray_info_title), "%s", title.c_str());
+                    std::snprintf(d.tray_info_body, sizeof(d.tray_info_body), "%s", body.c_str());
+                    d.tray_info_seq.fetch_add(1);
+                }
+            }
+            d.tray_active.store(1);
+            d.tray_seq.fetch_add(1);
+            d.ev.notify_all();
+        } else if (nim == 4 && cbData >= 812) {  // NIM_SETVERSION
+            d.tray_version.store(*gp<u32>(lpData + 808));
+        } else if (nim == 2) {  // NIM_DELETE
+            if (d.tray_hwnd.load() == nid_hwnd && d.tray_uid.load() == nid_uid) {
+                d.tray_active.store(0);
+                d.tray_seq.fetch_add(1);
+                d.ev.notify_all();
+            }
+        }
+        return 1;
+    }
     case 0x81: {  // WM_NCCREATE
         u64 name = lp ? *gp<u64>(lp + 0x38) : 0;
         if (name && *gp<u16>(name) != 0xFFFF) {

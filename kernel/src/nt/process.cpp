@@ -2,12 +2,14 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "../boot.hpp"
 #include "../image.hpp"
 #include "../hostinfo.hpp"
 #include "../fs.hpp"
+#include "../file.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../spawn.hpp"
@@ -108,10 +110,24 @@ void set_priority_class(int pid, u8 cls) {
     for (int tid : host_thread_ids(pid)) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), cls == 1 ? kNiceIdle : cls == 5 ? kNiceBelow : 0);
 }
 
+// ProcessImageFileMapping takes a file handle as input. Compare with the mapped
+// image, even if another file has since replaced it at the original path.
+static NTSTATUS check_image_file(const Process& p, u64 buf, u32 len) {
+    if (len != sizeof(u64)) return st::INFO_LENGTH_MISMATCH;
+    if (!buf) return st::ACCESS_VIOLATION;
+    NTSTATUS s;
+    auto file = ref_as<File>(*gp<u64>(buf), ObjType::File, s);
+    if (!file) return s;
+    struct stat sb;
+    if (!p.cell || !p.cell->image_ino || fstat(file->fd, &sb) != 0) return st::UNSUCCESSFUL;
+    return sb.st_dev == p.cell->image_dev && sb.st_ino == p.cell->image_ino ? st::SUCCESS : st::UNSUCCESSFUL;
+}
+
 static NTSTATUS query_remote_process(Process& p, u32 cls, u64 buf, u32 len, u32* ret) {
     std::unique_lock lk(wait_mutex());
     u32 status = p.status();
     lk.unlock();
+    if (cls == 0x2C) return check_image_file(p, buf, len);
     if (is_usage(cls)) return query_usage(p.host_pid, cls, buf, len, ret);
     switch (cls) {
         case 0: {  // ProcessBasicInformation / ProcessExtendedBasicInformation (0x40 bytes)
@@ -168,6 +184,7 @@ NTSYS(NtQueryInformationProcess) {
     u32 len = c.arg32(3);
     u32* ret = out_ptr<u32>(c.arg(4));
     auto& p = process();
+    if (cls == 0x2C) return check_image_file(p, buf, len);
     if (is_usage(cls)) return query_usage(getpid(), cls, buf, len, ret);
     switch (cls) {
         case 0: {  // ProcessBasicInformation / ProcessExtendedBasicInformation (0x40 bytes)
@@ -466,6 +483,15 @@ NTSYS(NtSetInformationThread) {
             if (cells) *gp<u64>(cells + u64(i) * 8) = 0;
         }
     }
+    if (c.arg32(1) == 0x1D) {  // ThreadWow64Context
+        constexpr u32 kSize = 0x2CC;
+        if (!g_wow || th->remote || !th->teb) return st::NOT_SUPPORTED;
+        if (c.arg32(3) != kSize) return st::INFO_LENGTH_MISMATCH;
+        const u64 cpu = *gp<u64>(th->teb + 0x1488);
+        if (!cpu || !AddressSpace::get().writable(cpu, 4 + kSize)) return st::NOT_SUPPORTED;
+        std::memcpy(gp<void>(cpu + 4), gp<void>(c.arg(2)), kSize);
+        return st::SUCCESS;
+    }
     if (c.arg32(1) == 0x26) {  // ThreadNameInformation (SetThreadDescription)
         if (c.arg32(3) < sizeof(UnicodeString)) return st::INFO_LENGTH_MISMATCH;
         std::u16string name = read_ustr(c.arg(2));
@@ -480,8 +506,10 @@ NTSYS(NtSetInformationThread) {
 
 static void load_context(Call& c, const Context& ctx) {
     context_to_uc(ctx, c.uc);
+#if !defined(__x86_64__)
     // x18 is the TEB and belongs to the kernel: no context a thread loads can change it.
     if (c.th) c.uc->uc_mcontext.regs[18] = c.th->teb;
+#endif
     c.replaced = true;
 }
 
@@ -490,7 +518,11 @@ NTSYS(NtContinue) {
     std::memcpy(&ctx, gp<void>(c.arg(0)), sizeof(ctx));
     bool test_alert = c.arg(1) & 1;
     load_context(c, ctx);
+#if defined(__x86_64__)
+    if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.Rax));
+#else
     if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.X[0]));
+#endif
     return st::SUCCESS;
 }
 
@@ -501,7 +533,11 @@ NTSYS(NtContinueEx) {
     // A small value is a BOOLEAN TestAlert; otherwise a KCONTINUE_ARGUMENT {Type, Flags}.
     bool test_alert = arg < 0x10000 ? (arg & 1) : (*gp<u32>(arg + 4) & 1);
     load_context(c, ctx);
+#if defined(__x86_64__)
+    if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.Rax));
+#else
     if (test_alert) deliver_apc(c.uc, static_cast<u32>(ctx.X[0]));
+#endif
     return st::SUCCESS;
 }
 
@@ -557,7 +593,11 @@ NTSYS(NtGetContextThread) {
         return st::SUCCESS;
     }
     context_from_uc(c.uc, cur);
+#if defined(__x86_64__)
+    cur.Rax = st::SUCCESS;  // what the caller sees after the call returns
+#else
     cur.X[0] = st::SUCCESS;  // what the caller sees after the call returns
+#endif
     cur.ContextFlags = flags;
     std::memcpy(out, &cur, sizeof(cur));
     return st::SUCCESS;
@@ -588,7 +628,7 @@ NTSYS(NtTerminateProcess) {
     if (status >= 0xC0000000u) {
         // A process that ends on an error: where it decided to.
         u64 mask = AddressSpace::get().limit() - 1;
-        u64 fp = c.uc->uc_mcontext.regs[29];
+        u64 fp = c.fp();
         std::string bt;
         for (int k = 0; k < 16 && fp && AddressSpace::get().readable(fp, 16); ++k) {
             char b[24];

@@ -1,3 +1,45 @@
+#if defined(__x86_64__)
+// void pn_enter(const uint64_t regs[19]);
+// Layout: 0:rax, 1:rcx, 2:rdx, 3:rbx, 4:rsp, 5:rbp, 6:rsi, 7:rdi,
+//         8:r8, 9:r9, 10:r10, 11:r11(scratch), 12:r12, 13:r13, 14:r14, 15:r15,
+//         16:rip, 17:selector_ptr (set to 1 = SYSCALL_DISPATCH_FILTER_BLOCK),
+//         18:wow_fs_sel (if non-zero, loaded into %fs for 32-bit WOW64 TEB32)
+    .text
+    .global pn_enter
+    .type pn_enter, %function
+    .p2align 4
+pn_enter:
+    mov     %rdi, %r11
+    mov     17*8(%r11), %rax
+    test    %rax, %rax
+    jz      1f
+    movb    $1, (%rax)
+1:
+    mov     18*8(%r11), %rax
+    test    %rax, %rax
+    jz      2f
+    mov     %ax, %fs
+2:
+    mov     4*8(%r11), %rsp
+    mov     0*8(%r11), %rax
+    mov     1*8(%r11), %rcx
+    mov     2*8(%r11), %rdx
+    mov     3*8(%r11), %rbx
+    mov     5*8(%r11), %rbp
+    mov     6*8(%r11), %rsi
+    mov     7*8(%r11), %rdi
+    mov     8*8(%r11), %r8
+    mov     9*8(%r11), %r9
+    mov     10*8(%r11), %r10
+    mov     12*8(%r11), %r12
+    mov     13*8(%r11), %r13
+    mov     14*8(%r11), %r14
+    mov     15*8(%r11), %r15
+    jmp     *16*8(%r11)
+    .size pn_enter, .-pn_enter
+
+    .section .note.GNU-stack,"",@progbits
+#else
 // void pn_enter(const uint64_t regs[33]);  x0..x30, sp, pc
 // Loads the Windows register state and jumps to it. x16 and x17 are intra-procedure
 // scratch registers in the Windows ABI, so they carry no state into the new context.
@@ -30,3 +72,4 @@ pn_enter:
     .size pn_enter, .-pn_enter
 
     .section .note.GNU-stack,"",%progbits
+#endif

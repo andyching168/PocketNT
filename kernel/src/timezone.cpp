@@ -1,6 +1,10 @@
 #include "timezone.hpp"
 
+#ifdef __ANDROID__
 #include <sys/system_properties.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -165,9 +169,19 @@ constexpr Places kPlaces[] = {
 
 std::string host_zone() {
     if (const char* tz = std::getenv("TZ"); tz && *tz) return tz[0] == ':' ? tz + 1 : tz;
+#ifdef __ANDROID__
     char value[PROP_VALUE_MAX] = "";
     __system_property_get("persist.sys.timezone", value);
     return value;
+#else
+    char buf[256] = "";
+    ssize_t n = readlink("/etc/localtime", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        if (const char* p = std::strstr(buf, "zoneinfo/")) return p + 9;
+    }
+    return "UTC";
+#endif
 }
 
 const char* zone_of(const std::string& place) {

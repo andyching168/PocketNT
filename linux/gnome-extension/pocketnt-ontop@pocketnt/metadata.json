@@ -1,0 +1,7 @@
+{
+  "uuid": "pocketnt-ontop@pocketnt",
+  "name": "PocketNT Always-on-Top Bridge",
+  "description": "Lets PocketNT Windows apps (e.g. LINE Pin Window) toggle Always-on-Top on GNOME Wayland.",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "version": 1
+}

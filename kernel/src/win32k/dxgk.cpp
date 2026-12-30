@@ -577,11 +577,34 @@ static void to_8_bits(const decltype(Object::what)& a, u64 memory, std::vector<u
                 to[x] = (v >> 30) * 0x55000000u | (v >> 2 & 0xFF) << 16 | (v >> 12 & 0xFF) << 8 | (v >> 22 & 0xFF);
             }
         } else {
-            const __fp16* in = gp<__fp16>(memory + u64(y) * a.pitch);
+            auto half_to_float = [](u16 h) -> float {
+                u32 sign = (u32(h) & 0x8000u) << 16;
+                u32 exp = (h >> 10) & 0x1Fu;
+                u32 mant = h & 0x3FFu;
+                u32 f = 0;
+                if (exp == 0) {
+                    if (mant) {
+                        exp = 127 - 14;
+                        while (!(mant & 0x400u)) { mant <<= 1; --exp; }
+                        f = sign | (exp << 23) | ((mant & 0x3FFu) << 13);
+                    } else {
+                        f = sign;
+                    }
+                } else if (exp == 31) {
+                    f = sign | 0x7F800000u | (mant << 13);
+                } else {
+                    f = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+                }
+                float out_f;
+                std::memcpy(&out_f, &f, 4);
+                return out_f;
+            };
+            const u16* in = gp<u16>(memory + u64(y) * a.pitch);
             auto level = [&](float v) { return u32{curve[static_cast<size_t>(v > 0 ? std::min(v, 1.0f) * 4096 : 0)]}; };
             for (u32 x = 0; x < a.width; ++x, in += 4) {
-                const float alpha = in[3];
-                to[x] = static_cast<u32>((alpha > 0 ? std::min(alpha, 1.0f) : 0) * 255 + 0.5f) << 24 | level(in[0]) << 16 | level(in[1]) << 8 | level(in[2]);
+                const float alpha = half_to_float(in[3]);
+                to[x] = static_cast<u32>((alpha > 0 ? std::min(alpha, 1.0f) : 0) * 255 + 0.5f) << 24 |
+                        level(half_to_float(in[0])) << 16 | level(half_to_float(in[1])) << 8 | level(half_to_float(in[2]));
             }
         }
     }

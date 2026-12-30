@@ -87,6 +87,31 @@ std::vector<Root> host_roots() {
         closedir(d);
         if (!roots.empty()) break;
     }
+    if (roots.empty()) {
+        for (const char* bundle : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"}) {
+            std::ifstream f(bundle);
+            if (!f) continue;
+            std::stringstream text;
+            text << f.rdbuf();
+            const std::string all = text.str();
+            static const char kBegin[] = "-----BEGIN CERTIFICATE-----";
+            static const char kEnd[] = "-----END CERTIFICATE-----";
+            for (size_t pos = 0; (pos = all.find(kBegin, pos)) != std::string::npos;) {
+                size_t end = all.find(kEnd, pos);
+                if (end == std::string::npos) break;
+                std::string der = certificate_in(all.substr(pos, end - pos + sizeof(kEnd) - 1));
+                pos = end + sizeof(kEnd) - 1;
+                if (der.empty()) continue;
+                u32 head[3] = {32, 1, static_cast<u32>(der.size())};
+                Root r;
+                r.name = sha1_hex(der);
+                r.blob.assign(reinterpret_cast<u8*>(head), reinterpret_cast<u8*>(head) + sizeof head);
+                r.blob.insert(r.blob.end(), der.begin(), der.end());
+                roots.push_back(std::move(r));
+            }
+            if (!roots.empty()) break;
+        }
+    }
     return roots;
 }
 

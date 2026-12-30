@@ -81,7 +81,7 @@ namespace {
 
 Window* root_owner(Window* w) {
     w = w->top();
-    while (w && w->owner() && w->owner()->visible()) w = w->owner()->top();
+    while (w && !w->view_w && w->owner() && w->owner()->visible()) w = w->owner()->top();
     return w;
 }
 
@@ -96,9 +96,22 @@ bool of_shell(Window* w) {
 bool main_window(Window* w) {
     if (!w->visible() || w->server_proc || w->destroying || !w->top_level() || of_shell(w)) return false;
     if (w->exstyle() & 0x40000 /*WS_EX_APPWINDOW*/) return true;
-    if (w->exstyle() & (WS_EX_TOOLWINDOW | 0x08000000 /*WS_EX_NOACTIVATE*/)) return false;
-    if (w->owner() && w->owner()->visible()) return false;
-    return !w->text.empty() && w->rect().width() > 1;
+    const Rect r = w->rect();
+    if (r.width() <= 1 || r.height() <= 1) return false;
+    // Allow unowned topmost notification popups (e.g. LINE's own notification toast) as standalone Wayland windows.
+    if (!w->owner() && (w->exstyle() & WS_EX_TOPMOST) && !(w->exstyle() & WS_EX_TRANSPARENT) &&
+        r.width() >= 220 && r.height() >= 60) {
+        return true;
+    }
+    if (w->exstyle() & (WS_EX_TOOLWINDOW | 0x08000000 /*WS_EX_NOACTIVATE*/ | WS_EX_TRANSPARENT)) return false;
+    // Allow owned dialogs, image/media viewers, and file pickers to open as independent Wayland windows.
+    if (w->owner() && w->owner()->visible()) {
+        const bool dialog_like = (w->style() & (WS_CAPTION | WS_THICKFRAME)) != 0;
+        return (dialog_like && r.width() >= 240 && r.height() >= 180) || (r.width() >= 360 && r.height() >= 260);
+    }
+    if (!w->text.empty()) return true;
+    // Frameless unowned viewers (e.g. LINE Image Viewer) may have an empty title.
+    return r.width() >= 200 && r.height() >= 150;
 }
 
 u64 view_of(Window* w) {
@@ -130,16 +143,10 @@ void fit_window(Call& c, Window* w) {
     if (w->view_w) {
         if (w->style() & WS_MINIMIZE) show_window(c, w, 9);
         if (w->dead) return;
-        if (!w->viewed) {
-            w->viewed = true;
-            w->was_free = !(w->style() & WS_MAXIMIZE);
-            if (sizes && w->was_free) show_window(c, w, 3);
-            if (w->dead) return;
-        }
+        w->viewed = true;
         Rect r = w->rect();
         if (sizes) {
-            const i32 b = (w->style() & WS_CAPTION) ? frame_width(w) : 0;
-            r = Rect{-b, (w->style() & WS_CAPTION) ? -b : 0, w->view_w + b, w->view_h + b};
+            r = Rect{0, 0, w->view_w, w->view_h};
         } else {
             r = offset(r, std::max(0, (w->view_w - r.width()) / 2) - r.left, std::max(0, (w->view_h - r.height()) / 2) - r.top);
         }

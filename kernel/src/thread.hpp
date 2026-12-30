@@ -77,6 +77,7 @@ struct Thread : Object {
     Context first{};                            // what it starts with
     sigjmp_buf exit_jmp;
     void* altstack = nullptr;
+    u16 wow_fs_sel = 0;  // x86-64 WOW64 LDT selector for 32-bit FS (TEB32)
     u64 host_scs[512] = {};  // x18 target for host code (shadow call stack, if used)
     bool waitable() const override { return true; }
     bool signaled(Thread*) const override { return exited || (remote && remote->signaled(nullptr)); }
@@ -103,13 +104,30 @@ extern thread_local Thread* t_self;
 struct Call {
     ucontext_t* uc;
     Thread* th;
-    bool replaced = false;  // handler loaded a new context; x0 must not be overwritten
+    bool replaced = false;  // handler loaded a new context; return register must not be overwritten
 
+#if defined(__x86_64__)
+    u64 sp() const { return static_cast<u64>(uc->uc_mcontext.gregs[REG_RSP]); }
+    u64 fp() const { return static_cast<u64>(uc->uc_mcontext.gregs[REG_RBP]); }
+    void set_ret(u64 r) { uc->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(r); }
+    u64 arg(int i) {
+        switch (i) {
+            case 0: return static_cast<u64>(uc->uc_mcontext.gregs[REG_R10]);
+            case 1: return static_cast<u64>(uc->uc_mcontext.gregs[REG_RDX]);
+            case 2: return static_cast<u64>(uc->uc_mcontext.gregs[REG_R8]);
+            case 3: return static_cast<u64>(uc->uc_mcontext.gregs[REG_R9]);
+            default: return *reinterpret_cast<u64*>(sp() + 0x28 + static_cast<u64>(i - 4) * 8);
+        }
+    }
+#else
     u64& x(int i) { return reinterpret_cast<u64*>(uc->uc_mcontext.regs)[i]; }
     u64 sp() const { return uc->uc_mcontext.sp; }
+    u64 fp() const { return uc->uc_mcontext.regs[29]; }
+    void set_ret(u64 r) { x(0) = r; }
     u64 arg(int i) {
         return i < 8 ? x(i) : *reinterpret_cast<u64*>(uc->uc_mcontext.sp + static_cast<u64>(i - 8) * 8 + (g_ec ? 16 : 0));
     }
+#endif
     u32 arg32(int i) { return static_cast<u32>(arg(i)); }
     // A BOOLEAN: only its low byte is defined, the rest of the register or stack slot is garbage.
     bool flag(int i) { return static_cast<u8>(arg(i)) != 0; }

@@ -23,6 +23,8 @@ struct Interface {
     bool up = false;
     std::u16string guid;  // with braces
     u8 guid_bytes[16] = {};
+    u8 mac[6] = {};
+    u16 mac_len = 0;
     struct Address {
         sockaddr_in6 a;  // or a sockaddr_in
         u8 prefix;

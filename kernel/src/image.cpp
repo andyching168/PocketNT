@@ -64,15 +64,33 @@ static bool full_pread(int fd, void* dst, size_t len, off_t off) {
 bool g_ec = false;
 u64 g_translator = 0, g_translator_end = 0;
 bool x64_allowed() {
+#if defined(__x86_64__)
+    return false;  // native x64 host does not use ARM64EC/Prism
+#else
     static const bool yes = [] {
         const char* v = std::getenv("POCKETNT_X64");  // 0: do without
         ResolvedPath rp;
         return !(v && *v == '0') && nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\xtajit64.dll", rp)) && rp.exists;
     }();
     return yes;
+#endif
 }
 bool g_wow = false, g_wow_up = false;
 bool x86_allowed() {
+#if defined(__x86_64__)
+    static const bool yes = [] {
+        const char* v = std::getenv("POCKETNT_X86");  // 0: do without
+        if (v && *v == '0') return false;
+        for (const char16_t* f : {u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll",
+                                  u"\\??\\C:\\Windows\\System32\\wow64cpu.dll",
+                                  u"\\??\\C:\\Windows\\System32\\wow64.dll"}) {
+            ResolvedPath rp;
+            if (!nt_success(resolve_nt_path(f, rp)) || !rp.exists) return false;
+        }
+        return true;
+    }();
+    return yes;
+#else
     static const bool yes = [] {
         const char* v = std::getenv("POCKETNT_X86");  // 0: do without
         if (v && *v == '0') return false;
@@ -83,10 +101,15 @@ bool x86_allowed() {
         return true;
     }();
     return yes;
+#endif
 }
 bool ImageInfo::runs() const {
     if (g_wow && machine == IMAGE_FILE_MACHINE_I386) return true;
+#if defined(__x86_64__)
+    return il_only || machine == IMAGE_FILE_MACHINE_AMD64;
+#else
     return il_only || (g_ec ? machine == IMAGE_FILE_MACHINE_AMD64 : machine == IMAGE_FILE_MACHINE_ARM64);
+#endif
 }
 void ec_mark(u64 at, u64 size, bool native) {
     if (!g_ec || !process().peb) return;
@@ -268,6 +291,7 @@ NTSTATUS read_image_info(int fd, ImageInfo& out) {
     u32 config_rva = 0;
     NTSTATUS s = parse_headers(fd, hdr, n, out, config_rva);
     if (!nt_success(s)) return s;
+#if !defined(__x86_64__)
     if (out.machine == (g_ec ? IMAGE_FILE_MACHINE_ARM64 : IMAGE_FILE_MACHINE_AMD64)) {
         read_arm64x(fd, out, config_rva);
         if (!out.changes.empty()) {
@@ -276,6 +300,7 @@ NTSTATUS read_image_info(int fd, ImageInfo& out) {
             if (!nt_success(s)) return s;
         }
     }
+#endif
     struct stat sb;
     out.file_size = fstat(fd, &sb) == 0 ? static_cast<u32>(sb.st_size) : 0;
     return st::SUCCESS;
@@ -656,14 +681,53 @@ void images_init(const std::string& root, bool tidy) {
     if (tidy) tidy_shared_images();
 }
 
+#if defined(__x86_64__)
+// On Linux x86-64, executing `mov gs, 0x2b` zeroes MSR_GS_BASE (wiping TEB64).
+// Patch that single instruction in wow64cpu.dll to NOPs so GS_BASE stays intact.
+static void patch_wow64cpu(const Section& sec, u64 at) {
+    std::string p = narrow(sec.nt_path);
+    for (char& ch : p) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (p.size() < 12 || p.compare(p.size() - 12, 12, "wow64cpu.dll") != 0) return;
+    auto& as = AddressSpace::get();
+    for (auto& sc : sec.img.sections) {
+        if (!runs_code(sc)) continue;
+        u8* code = gp<u8>(at + sc.va);
+        for (u32 i = 0; i + 6 <= sc.vsize; ++i) {
+            if (code[i] == 0x8E && code[i + 1] == 0xD9 &&
+                code[i + 2] == 0x8E && code[i + 3] == 0xC1 &&
+                code[i + 4] == 0x8E && code[i + 5] == 0xE9) {
+                u64 pg = align_down(at + sc.va + i, kPage), sz = kPage;
+                u32 old = 0;
+                if (nt_success(as.protect(pg, sz, PAGE_EXECUTE_READWRITE, old))) {
+                    code[i + 4] = 0x90;
+                    code[i + 5] = 0x90;
+                    as.protect(pg, sz, old, old);
+                    PN_INFO("[wow] patched mov gs,ecx in wow64cpu.dll at +0x%x", sc.va + i + 4);
+                }
+            }
+        }
+    }
+}
+#endif
+
 NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
     const ImageInfo& img = sec->img;
     // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
-    const u64 below = img.wide ? zero_bits : 0;
+    u64 below = img.wide ? zero_bits : 0;
+#if defined(__x86_64__)
+    if (g_wow && !below) {
+        std::string p = narrow(sec->nt_path);
+        for (char& ch : p) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (p.size() >= 12 && p.compare(p.size() - 12, 12, "wow64cpu.dll") == 0) below = 0x7FFFFFFF;
+    }
+#endif
     Origin o;
     if (int fd = shared_image(*sec, o); fd >= 0) {
         NTSTATUS s = map_shared_image(sec, fd, o.base, base, below);
         ::close(fd);
+#if defined(__x86_64__)
+        if (nt_success(s)) patch_wow64cpu(*sec, base);
+#endif
         return s;
     }
     auto& as = AddressSpace::get();

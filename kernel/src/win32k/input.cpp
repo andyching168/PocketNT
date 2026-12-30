@@ -44,8 +44,13 @@ void cursor_pos(i32& x, i32& y) {
 }
 
 void set_cursor_pos(i32 x, i32 y) {
-    input_state().x = std::clamp(x, 0, screen_w() - 1);
-    input_state().y = std::clamp(y, 0, screen_h() - 1);
+    if (display().views) {
+        input_state().x = x;
+        input_state().y = y;
+    } else {
+        input_state().x = std::clamp(x, 0, screen_w() - 1);
+        input_state().y = std::clamp(y, 0, screen_h() - 1);
+    }
 }
 
 Rect cursor_clip() {
@@ -516,6 +521,30 @@ void input_line(const std::string& line) {
     case 'I':
         clipboard_set_image(line);
         break;
+    case 'y': {  // Linux GNOME tray icon click ("y activate")
+        Display& d = display();
+        Window* tw = window(d.tray_hwnd.load());
+        u32 cb = d.tray_cb_msg.load();
+        u32 uid = d.tray_uid.load();
+        u32 ver = d.tray_version.load();
+        if (tw && cb) {
+            if (ver >= 4) {
+                post_message(tw, cb, 0, (static_cast<u64>(uid) << 16) | 0x0400 /*NIN_SELECT*/);
+                post_message(tw, cb, 0, (static_cast<u64>(uid) << 16) | 0x0202 /*WM_LBUTTONUP*/);
+            } else {
+                post_message(tw, cb, uid, 0x0201 /*WM_LBUTTONDOWN*/);
+                post_message(tw, cb, uid, 0x0202 /*WM_LBUTTONUP*/);
+                post_message(tw, cb, uid, 0x0203 /*WM_LBUTTONDBLCLK*/);
+            }
+            for (Window* k = desktop()->first_child(); k; k = k->next()) {
+                if (k->pid == tw->pid && main_window(k)) {
+                    if (k->style() & WS_MINIMIZE) post_message(k, 0x0112 /*WM_SYSCOMMAND*/, 0xF120 /*SC_RESTORE*/, 0);
+                    break;
+                }
+            }
+        }
+        break;
+    }
     case 'p': {
         std::string s;
         for (const char* p = a; *p; ++p) {

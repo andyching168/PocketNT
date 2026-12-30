@@ -18,6 +18,7 @@
 #include "../fs.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
+#include "../nls.hpp"
 #include "../spawn.hpp"
 #include "../syscall.hpp"
 #include "../win32k/host.hpp"
@@ -317,6 +318,95 @@ NTSYS(NtCreateUserProcess) {
     while (!image_nt.empty() && image_nt.back() == 0) image_nt.pop_back();
     if (image_nt.empty()) return st::INVALID_PARAMETER;
 
+    // Redirect `pntshell.exe [android] open/share <url-or-path>` (registered in HKCR for http/https/mailto
+    // and file associations) directly to Linux xdg-open.
+    if (upcase(image_nt).ends_with(u"\\PNTSHELL.EXE")) {
+        bool norm = *gp<u32>(pp + kFlags) & 1;
+        std::u16string args = ustr(pp, kCmdLine, norm);
+        auto next_tok = [&](size_t& p) -> std::u16string {
+            while (p < args.size() && args[p] == u' ') ++p;
+            if (p >= args.size()) return {};
+            if (args[p] == u'"') {
+                size_t end = args.find(u'"', p + 1);
+                std::u16string tok = end == std::u16string::npos ? args.substr(p + 1) : args.substr(p + 1, end - p - 1);
+                p = end == std::u16string::npos ? args.size() : end + 1;
+                return tok;
+            }
+            size_t end = args.find(u' ', p);
+            std::u16string tok = end == std::u16string::npos ? args.substr(p) : args.substr(p, end - p);
+            p = end == std::u16string::npos ? args.size() : end;
+            return tok;
+        };
+        size_t pos = 0;
+        next_tok(pos);  // argv[0]
+        std::u16string verb = upcase(next_tok(pos));
+        if (verb == u"ANDROID") verb = upcase(next_tok(pos));
+        while (pos < args.size() && args[pos] == u' ') ++pos;
+        std::u16string target = args.substr(pos);
+        while (!target.empty() && (target.front() == u' ' || target.front() == u'"')) target.erase(target.begin());
+        while (!target.empty() && (target.back() == u' ' || target.back() == u'"')) target.pop_back();
+        if ((verb == u"OPEN" || verb == u"SHARE") && !target.empty()) {
+            std::u16string upt = upcase(target);
+            if (upt.starts_with(u"HTTP://") || upt.starts_with(u"HTTPS://") ||
+                upt.starts_with(u"MAILTO:") || upt.starts_with(u"TEL:")) {
+                std::string url = cp_from_utf16(65001, target);
+                PN_INFO("[shell] redirecting URL -> %s", url.c_str());
+                win32k::tell_display("open " + url);
+                return 0xC0000120;  // STATUS_CANCELLED (handled natively on Linux)
+            }
+            ResolvedPath rp;
+            std::u16string nt = target.starts_with(u"\\??\\") ? target : (u"\\??\\" + target);
+            if (nt_success(resolve_nt_path(nt, rp)) && !rp.host.empty()) {
+                char real[4096];
+                std::string host = ::realpath(rp.host.c_str(), real) ? std::string(real) : rp.host;
+                PN_INFO("[shell] redirecting file open -> %s", host.c_str());
+                win32k::tell_display("open " + host);
+                return 0xC0000120;
+            }
+        }
+        return 0xC0000120;  // Don't execute the placeholder PE on Linux
+    }
+
+    // Redirect browser / Windows URL handler launches (msedge.exe, OpenWith.exe, LaunchWinApp.exe, etc.)
+    // directly to Linux xdg-open so clicking links in LINE opens in the native Linux browser.
+    {
+        std::u16string upimg = upcase(image_nt);
+        if (upimg.ends_with(u"\\MSEDGE.EXE") || upimg.ends_with(u"\\IEXPLORE.EXE") ||
+            upimg.ends_with(u"\\OPENWITH.EXE") || upimg.ends_with(u"\\LAUNCHWINAPP.EXE")) {
+            bool norm = *gp<u32>(pp + kFlags) & 1;
+            std::u16string args = ustr(pp, kCmdLine, norm);
+            size_t pos = 0;
+            while (pos < args.size()) {
+                while (pos < args.size() && args[pos] == u' ') ++pos;
+                if (pos >= args.size()) break;
+                std::u16string tok;
+                if (args[pos] == u'"') {
+                    size_t end = args.find(u'"', pos + 1);
+                    tok = end == std::u16string::npos ? args.substr(pos + 1) : args.substr(pos + 1, end - pos - 1);
+                    pos = end == std::u16string::npos ? args.size() : end + 1;
+                } else {
+                    size_t end = args.find(u' ', pos);
+                    tok = end == std::u16string::npos ? args.substr(pos) : args.substr(pos, end - pos);
+                    pos = end == std::u16string::npos ? args.size() : end;
+                }
+                std::u16string upt = upcase(tok);
+                size_t uoff = std::u16string::npos;
+                if (upt.starts_with(u"HTTP://") || upt.starts_with(u"HTTPS://") || upt.starts_with(u"MAILTO:")) uoff = 0;
+                else if (auto p = upt.find(u"HTTPS://"); p != std::u16string::npos) uoff = p;
+                else if (auto p = upt.find(u"HTTP://"); p != std::u16string::npos) uoff = p;
+                else if (auto p = upt.find(u"MAILTO:"); p != std::u16string::npos) uoff = p;
+                if (uoff != std::u16string::npos) {
+                    std::string url = cp_from_utf16(65001, tok.substr(uoff));
+                    std::fprintf(stderr, "[shell] redirecting URL (%s) -> %s\n", narrow(image_nt).c_str(), url.c_str());
+                    win32k::tell_display("open " + url);
+                    return 0xC0000120;
+                }
+            }
+            std::fprintf(stderr, "[shell] URL handler without URL: img=%s cmd=%s\n",
+                         narrow(image_nt).c_str(), cp_from_utf16(65001, args).c_str());
+        }
+    }
+
     // The image must be one we can run.
     NTSTATUS s;
     auto sec = open_image_section(image_nt, s);
@@ -347,6 +437,46 @@ NTSYS(NtCreateUserProcess) {
     if (pflags & 0x40) spec.protection = protection;  // PROCESS_CREATE_FLAGS_PROTECTED_PROCESS
     spec.image = image_nt.rfind(u"\\??\\", 0) == 0 ? image_nt.substr(4) : image_nt;
     spec.cmdline = ustr(pp, kCmdLine, normalized);
+
+    // Redirect `explorer.exe /select,<path>` or `explorer.exe <path>` (e.g. LINE's "開啟資料夾")
+    // directly to the native Linux file manager (Nautilus / xdg-open).
+    if (upcase(spec.image).ends_with(u"\\EXPLORER.EXE") && !spec.cmdline.empty()) {
+        std::u16string args = spec.cmdline;
+        // Skip argv[0] (quoted or unquoted)
+        size_t pos = 0;
+        while (pos < args.size() && args[pos] == u' ') ++pos;
+        if (pos < args.size() && args[pos] == u'"') {
+            pos = args.find(u'"', pos + 1);
+            pos = pos == std::u16string::npos ? args.size() : pos + 1;
+        } else {
+            pos = args.find(u' ', pos);
+            pos = pos == std::u16string::npos ? args.size() : pos;
+        }
+        while (pos < args.size() && args[pos] == u' ') ++pos;
+        std::u16string rest = args.substr(pos);
+        bool reveal = false;
+        std::u16string up = upcase(rest);
+        if (up.starts_with(u"/SELECT,")) {
+            reveal = true;
+            rest = rest.substr(8);
+        } else if (up.starts_with(u"/SELECT ")) {
+            reveal = true;
+            rest = rest.substr(8);
+        }
+        while (!rest.empty() && (rest.front() == u' ' || rest.front() == u'"')) rest.erase(rest.begin());
+        while (!rest.empty() && (rest.back() == u' ' || rest.back() == u'"')) rest.pop_back();
+        if (!rest.empty()) {
+            ResolvedPath rp;
+            std::u16string nt = rest.starts_with(u"\\??\\") ? rest : (u"\\??\\" + rest);
+            if (nt_success(resolve_nt_path(nt, rp)) && !rp.host.empty()) {
+                char real[4096];
+                std::string host = ::realpath(rp.host.c_str(), real) ? std::string(real) : rp.host;
+                PN_INFO("[shell] redirecting explorer.exe (%s) -> %s", reveal ? "reveal" : "open", host.c_str());
+                win32k::tell_display(std::string(reveal ? "reveal " : "open ") + host);
+                return 0xC0000120;  // STATUS_CANCELLED (handled natively on Linux)
+            }
+        }
+    }
     spec.cwd = ustr(pp, kCurDir, normalized);
     spec.dll_path = ustr(pp, kDllPath, normalized);
     spec.title = ustr(pp, kTitle, normalized);

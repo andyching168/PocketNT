@@ -41,8 +41,10 @@ const char* const kParts[] = {
     "Windows/resources", "Windows/en-US", "Windows/{lang}", "Windows/explorer.exe", "Windows/notepad.exe",
     "Windows/regedit.exe", "Windows/WindowsShell.Manifest", "Windows/System32/en-US", "Windows/System32/{lang}",
     "Windows/System32/drivers/etc", "Windows/System32/WinMetadata", "Windows/System32/spool/drivers/color",
-    // .NET Framework as ARM64 code, its assemblies, PowerShell, the management classes and the sounds.
-    "Windows/Microsoft.NET/FrameworkArm64", "Windows/Microsoft.NET/assembly/GAC_MSIL",
+    "Windows/System32/CatRoot", "Windows/System32/catroot2",
+    // .NET Framework, its assemblies, PowerShell, the management classes and the sounds.
+    "Windows/Microsoft.NET/FrameworkArm64", "Windows/Microsoft.NET/Framework64",
+    "Windows/Microsoft.NET/assembly/GAC_MSIL", "Windows/Microsoft.NET/assembly/GAC_64",
     "Windows/Microsoft.NET/assembly/GAC_Arm64", "Windows/assembly/GAC_MSIL", "Windows/assembly/GAC_Arm64",
     "Windows/assembly/GAC_64", "Windows/System32/WindowsPowerShell", "Windows/System32/wbem", "Windows/Media",
     // The registry and the Start menu.
@@ -181,7 +183,11 @@ Entry choose(const Node& image, const std::string& lang, bool edge) {
         for (const char* what : {"NTUSER.DAT", "AppData/Roaming/Microsoft"})
             if (const Node* n = at(image, std::string("Users/Default/") + what)) root.path(std::string(user) + what).put(*n);
 
+#if defined(__x86_64__)
+    common_controls(root, image, lang, "amd64", "Windows/System32");
+#else
     common_controls(root, image, lang, "arm64", "Windows/System32");
+#endif
     choose_x86(root, image, lang);
     // WPF looks for the lists of fonts that make up its own here on every 64-bit Windows.
     if (const Node* wpf = at(image, "Windows/Microsoft.NET/FrameworkArm64/v4.0.30319/WPF"))
@@ -275,7 +281,11 @@ int thread_count() {
 const Wim::Edition& edition(const Wim& wim, const char* index) {
     for (auto& e : wim.editions())
         if (e.index == std::atoi(index)) {
+#if defined(__x86_64__)
+            if (e.architecture != 9) fail("This edition is not for AMD64 (x64). PocketNT x64 needs Windows 11 x64.");
+#else
             if (e.architecture != 12) fail("This edition is not for ARM64. PocketNT needs Windows 11 for Arm.");
+#endif
             return e;
         }
     fail("The image has no edition %s.", index);

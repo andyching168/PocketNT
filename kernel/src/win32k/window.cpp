@@ -292,6 +292,11 @@ Window* desktop() {
     w->client() = w->rect();
     for (bool composited : {false, true}) *gp<u64>(desktop_info(composited) + di::spwnd) = w->pwnd;
     s.desktop = w;
+    // Hidden server-side Shell_TrayWnd so Shell_NotifyIconW succeeds and bridges tray icons to Linux.
+    Window* tray = new_root(u"Shell_TrayWnd", 0x8050, 0);
+    tray->style() &= ~WS_VISIBLE;
+    Window* after = nullptr;
+    link(tray, w, after);
     return w;
 }
 
