@@ -36,12 +36,18 @@ static void own_type() {
 
 int main() {
     for (const wchar_t* type : {L".txt", L".jpg", L".png", L".tif", L".mp4", L".mkv", L".mp3", L".wav", L".pdf", L".html", L".log", L".docx",
-                                L"ms-settings", L"mailto", L"https"}) {
+                                L"ms-settings", L"mailto", L"https", L"AllProtocols"}) {  // the last one is what a program that opens https gets
         wchar_t program[MAX_PATH] = L"";
         DWORD n = MAX_PATH;
         const HRESULT found = AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, type, L"open", program, &n);
         if (FAILED(found)) AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, type, nullptr, program, &(n = MAX_PATH));
         printf("%ls: %s\n", type, !*program ? "nothing opens it" : GetFileAttributesW(program) == INVALID_FILE_ATTRIBUTES ? "its program is missing" : "opens");
+    }
+    // Programs that name the verb must find it for links as well; Geekbench could not show its results.
+    for (const wchar_t* type : {L"http", L"https", L"AllProtocols"}) {
+        wchar_t command[600] = L"";
+        DWORD n = 600;
+        printf("%ls by name: %s\n", type, SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_COMMAND, type, L"open", command, &n)) ? "opens" : "nothing opens it");
     }
     own_type();
 

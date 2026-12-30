@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../nt.hpp"
@@ -24,6 +25,9 @@ struct FontSignature {
     u32 csb[2];
 };
 
+// The path of a font that a program has in memory: this and a descriptor.
+constexpr std::string_view kFontInMemory = "/proc/self/fd/";
+
 class FontFile {
 public:
     static std::shared_ptr<FontFile> open(const std::string& host_path, u32 face_index);
@@ -39,6 +43,7 @@ public:
     FontSignature sig{};
     u32 os2 = 0, head = 0, hhea = 0, post = 0, directory = 0;  // table offsets
     std::string path;                             // on the host
+    u64 written = 0;                              // the file's time, as Windows counts it
     u32 index = 0;                                // face in a collection
     std::atomic<bool> removed{false};             // a program's own font that it took back
     std::u16string family, style, full;           // in the system's language, else English
@@ -51,7 +56,7 @@ public:
     // The glyph's contours in font units (y up).
     bool outline(u16 g, std::vector<std::vector<Point>>& contours, int depth = 0) const;
     i32 advance_units(u16 g) const;
-    // A table by its tag ('cmap' = 0x636d6170), or the whole file for 0.
+    // A table by its tag ('cmap' = 0x636d6170), or the whole file for 0, and for 'ttcf' in a collection.
     bool table(u32 tag, u32& offset, u32& length) const;
     // Runs of characters the font has: {first, count}.
     std::vector<std::pair<u32, u32>> coverage() const;
@@ -74,16 +79,21 @@ private:
     void read_names(u32 name);
 };
 
-// Glyph numbers from kLinkedGlyph up mean the fallback font's glyph (number - kLinkedGlyph).
+// Glyph numbers from kLinkedGlyph up are of other fonts, for characters that the face lacks; they get them as they are met, and
+// mean the same in every font of the process.
 constexpr u16 kLinkedGlyph = 0x8000;
+struct LinkedGlyph {
+    const FontFile* file;
+    u16 glyph;
+};
+LinkedGlyph linked_glyph(u16 id);
 
 // One face at one pixel size.
 struct FontInstance {
     u32 id = 0;  // differs for every face, size and style; programs cache metrics under it
     std::shared_ptr<FontFile> file;
-    std::shared_ptr<FontFile> fallback;  // for characters the face lacks (CJK)
+    std::shared_ptr<FontFile> fallback;  // the font of the installed language, where the face is not for it
     float scale = 0;   // pixels per font unit
-    float fb_scale = 0;
     i32 em = 0;        // pixels
     i32 ascent = 0, descent = 0, internal_leading = 0, external_leading = 0;
     i32 ave_width = 0, max_width = 0;
@@ -92,10 +102,13 @@ struct FontInstance {
     bool fixed_pitch = false;
     u8 charset = 1;
     std::u16string face;
+    float turn[4] = {1, 0, 0, 1};  // where a pixel right and a pixel down go: other than this for text that is turned
     std::map<u32, Glyph> cache;
 
-    u16 glyph_id(u32 codepoint) const;      // 0 when neither font has it
-    bool is_linked(u16 id) const { return fallback && id >= kLinkedGlyph && id >= file->num_glyphs; }
+    // 0 when no font has it. Without `any`, only the face and the language's font count: programs that ask which characters a font
+    // has look for another one themselves.
+    u16 glyph_id(u32 codepoint, bool any = true) const;
+    bool is_linked(u16 id) const { return id >= kLinkedGlyph && id >= file->num_glyphs && linked_glyph(id).file; }
     const Glyph& glyph_by_id(u16 id);
     const Glyph& glyph(u32 codepoint) { return glyph_by_id(glyph_id(codepoint)); }
     i32 advance(u32 codepoint) { return glyph(codepoint).advance; }
@@ -105,6 +118,9 @@ struct FontInstance {
 // cell height, 0 = default).
 std::shared_ptr<FontInstance> font_instance(const std::u16string& face, i32 height, i32 weight, bool italic,
                                             bool underline, bool strikeout, u8 charset);
+
+// The same with its glyphs turned; their advance stays that along the line.
+std::shared_ptr<FontInstance> turned_font(const std::shared_ptr<FontInstance>& f, const float turn[4]);
 
 // Every face in C:\\Windows\\Fonts, and after them those the program added for itself. Its order stays, as programs know a face
 // by its place.

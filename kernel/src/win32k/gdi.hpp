@@ -50,12 +50,18 @@ struct Bitmap : GdiObject {
     bool bottom_up = false, shadow = false;
     std::vector<u32> colors;  // of an indexed DIB, as pixels
     u32 masks[3] = {0x7C00, 0x3E0, 0x1F};
+    // What else GetObject says of it.
+    u32 compression = 0;     // BI_RGB 0, BI_BITFIELDS 3: the masks are the program's
+    i32 per_meter[2] = {};
+    u64 section = 0;         // the program's, if that is where the pixels are
+    u32 section_offset = 0;
     void load();
     void store(i32 top, i32 bottom);
     u64 selected_into = 0;  // HDC
     u32* bits() { return external ? external : pixels.data(); }
+    u8* dib_row(i32 y) const { return gp<u8>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride); }  // from the top
     u32* row(i32 y) {
-        if (dib_bits && !shadow) return gp<u32>(dib_bits + u64(bottom_up ? height - 1 - y : y) * dib_stride);
+        if (dib_bits && !shadow) return reinterpret_cast<u32*>(dib_row(y));
         return bits() + size_t(y) * width;
     }
 };
@@ -97,10 +103,17 @@ struct Dc : GdiObject {
     Dc() : GdiObject(GDI_DC) {}
     std::shared_ptr<Bitmap> surface;  // what it draws on
     u64 hwnd = 0;                     // a window DC
+    bool drew = false;                // on that window, since it last scrolled
     Rect bounds;                      // drawn on since the last reset, while bounds_on
     bool bounds_on = false;
     i32 base_x = 0, base_y = 0;       // device origin on the surface
     i32 org_x = 0, org_y = 0;         // where the program's (0, 0) is: with its viewport and window origins
+    // LAYOUT_*: with LAYOUT_RTL (1) x counts from the right edge of the window or bitmap, `wide` pixels from the left one.
+    // Everything here stays as it is on the surface; what the program says goes through on_surface and pixel_x (draw.hpp).
+    u32 dir = 0;
+    i32 wide = 0;
+    bool mirrored() const { return (dir & 1) != 0; }
+    i32 axis() const { return 2 * base_x + wide - org_x; }
     // What may be drawn, in surface coordinates: for a window, what of it shows; then the
     // clip region the program selected (kept relative to the device origin).
     std::vector<Rect> clips;
@@ -121,6 +134,7 @@ struct Dc : GdiObject {
         bool has_region;
         u64 bitmap, font;
         float world[6];
+        u32 dir;
     };
     std::vector<Saved> saved;
 };
@@ -135,6 +149,7 @@ std::shared_ptr<T> gdi_get_as(u64 h, GdiType t) {
     return std::static_pointer_cast<T>(o);
 }
 bool gdi_delete(u64 h);
+u32 gdi_count();  // the process's own
 u64 stock_object(int index);
 // A region with its user attributes {flags, complexity, box}. gdi32 creates, sets and measures
 // rectangular regions in the attributes alone; get_region takes in what it changed, and

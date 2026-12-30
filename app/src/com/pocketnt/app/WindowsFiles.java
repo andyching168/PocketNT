@@ -74,7 +74,6 @@ public final class WindowsFiles extends ContentProvider {
         Context ctx = getContext();
         if (path == null || ctx == null || path.length() < 4) throw new FileNotFoundException(String.valueOf(uri));
         if (path.matches("/clip/clip-?[0-9]+\\.png")) return new File(ctx.getCacheDir(), path.substring(6));
-        if (path.equals("/update/" + Updates.FILE)) return new File(ctx.getCacheDir(), Updates.FILE);
         File base = path.startsWith("/c/") ? root(ctx) : path.startsWith("/d/") ? storage() : null;
         if (base == null) throw new FileNotFoundException(path);
         try {
@@ -168,11 +167,7 @@ public final class WindowsFiles extends ContentProvider {
         if (there != null) return "D:\\" + there.getPath().substring(storage().getCanonicalPath().length() + 1).replace('/', '\\');
         File dir = new File(root(ctx), "Users/user/Downloads");
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("mkdir " + dir);
-        String name = nameOf(ctx, uri);
-        int dot = name.lastIndexOf('.');
-        String stem = dot > 0 ? name.substring(0, dot) : name, end = dot > 0 ? name.substring(dot) : "";
-        File to = new File(dir, name);
-        for (int n = 2; to.exists(); n++) to = new File(dir, stem + " (" + n + ")" + end);
+        File to = WindowsDocuments.free(dir, nameOf(ctx, uri), null);
         try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
             if (in == null) throw new IOException(ctx.getString(R.string.file_unreadable));
             Files.copy(in, to.toPath());

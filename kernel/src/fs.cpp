@@ -1,5 +1,6 @@
 #include "fs.hpp"
 #include "image.hpp"
+#include "log.hpp"
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -21,6 +22,7 @@ void fs_init(const std::string& root) {
     g_root = root;
     while (g_root.size() > 1 && g_root.back() == '/') g_root.pop_back();
     g_volumes[0].host = g_root;
+    if (!read_case_table(g_root + "/Windows/System32/l_intl.nls")) PN_INFO("[fs] no l_intl.nls: only a to z are the same in any case");
     if (access("/", R_OK) != 0) g_volumes.back().listed = false;  // an app may not look there
 }
 
@@ -67,12 +69,8 @@ const std::string& fs_root() { return g_root; }
 
 static bool ieq(const std::u16string& a, const std::u16string& b) {
     if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        char16_t x = a[i], y = b[i];
-        if (x >= u'a' && x <= u'z') x -= 32;
-        if (y >= u'a' && y <= u'z') y -= 32;
-        if (x != y) return false;
-    }
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i] != b[i] && fold(a[i]) != fold(b[i])) return false;
     return true;
 }
 
@@ -80,10 +78,14 @@ static bool starts_with_i(const std::u16string& s, const std::u16string& prefix)
     return s.size() >= prefix.size() && ieq(s.substr(0, prefix.size()), prefix);
 }
 
-static std::u16string fold(std::u16string s) {
-    for (char16_t& c : s)
-        if (c >= u'a' && c <= u'z') c -= 32;
-    return s;
+// A name as the cache has it for finding: the same whatever the case of its letters. Most names are ASCII, and need no detour.
+static std::string fold_name(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) {
+        if (static_cast<unsigned char>(c) >= 0x80) return narrow(fold(widen(out)));
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+    }
+    return out;
 }
 
 // inotify hears nothing of what others do behind FUSE, as in the phone's shared storage.
@@ -104,10 +106,10 @@ struct Listing {
     bool settled = false;  // read long enough after the last change to have it all
     bool twins = false;    // there are names that differ in case only
     int watch = -1;
-    std::unordered_map<std::u16string, std::string> names;  // folded, and as they are
+    std::unordered_map<std::string, std::string> names;  // folded, and as they are
 
     void add(const char* name) {
-        auto [it, fresh] = names.emplace(fold(widen(name)), name);
+        auto [it, fresh] = names.emplace(fold_name(name), name);
         if (!fresh && it->second != name) twins = true;
     }
     bool read(const char* dir) {
@@ -156,23 +158,16 @@ static void hear_changes() {
             } else if (l.twins) {
                 unwatch(l);
             } else {
-                l.names.erase(fold(widen(e->name)));
+                l.names.erase(fold_name(e->name));
             }
         }
     }
 }
 
 // Finds the entry of dir whose name matches comp case-insensitively.
-static bool find_entry(const std::string& dir, const std::string& comp, std::string& out) {
-    struct stat sb;
-    std::string exact = dir + "/" + comp;
-    if (lstat(exact.c_str(), &sb) == 0) {
-        out = comp;
-        return true;
-    }
+static bool find_entry(const std::string& dir, const struct stat& sb, const std::string& comp, std::string& out) {
     const char* path = dir.empty() ? "/" : dir.c_str();
-    if (stat(path, &sb) != 0) return false;
-    std::u16string want = fold(widen(comp));
+    std::string want = fold_name(comp);
     std::lock_guard lk(g_listings_mu);
     hear_changes();
     if (g_listings.size() > 512) {
@@ -212,7 +207,7 @@ static bool find_entry(const std::string& dir, const std::string& comp, std::str
 }
 
 static bool device_name(const std::u16string& name, std::u16string& dev) {
-    static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid"};
+    static const char16_t* devs[] = {u"NUL", u"CON", u"CONIN$", u"CONOUT$", u"CONERR$", u"Nsi", u"MountPointManager", u"PntSound", u"PntAndroid", u"FltMgr"};
     for (auto* d : devs) {
         if (ieq(name, d)) {
             dev = d;
@@ -222,7 +217,7 @@ static bool device_name(const std::u16string& name, std::u16string& dev) {
     return false;
 }
 
-NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
+NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out, struct stat* info) {
     out = {};
     std::u16string p = nt_in;
     for (auto& c : p)
@@ -250,6 +245,14 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
             out.device = u"NamedPipe\\" + rest.substr(5);
             return st::SUCCESS;
         }
+        if (ieq(rest, u"PhysicalDrive0")) {
+            p = u"\\??\\C:";
+            out.disk = true;
+        }
+        if (starts_with_i(rest, u"USB#VID_") || starts_with_i(rest, u"HID#VID_")) {  // game controllers (nt/pad.cpp)
+            out.device = rest;
+            return st::SUCCESS;
+        }
         // The names the mount manager gives volumes (nt/mount.cpp).
         if (starts_with_i(rest, u"Volume{"))
             for (auto& v : g_volumes)
@@ -270,6 +273,10 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
         for (auto& v : g_volumes)
             if (ieq(p.substr(0, s), v.device())) drive = v.letter;
         drive_rel = s == std::u16string::npos ? u"\\" : p.substr(s);
+    } else if (starts_with_i(p, u"\\Device\\Harddisk0\\DR0")) {
+        drive = u'C';
+        drive_rel.clear();
+        out.disk = true;
     } else if (starts_with_i(p, u"\\Device\\")) {
         out.device = p.substr(8);
         return st::SUCCESS;
@@ -302,46 +309,153 @@ NTSTATUS resolve_nt_path(const std::u16string& nt_in, ResolvedPath& out) {
         i = j;
     }
 
-    std::string cur = volume->host;
-    out.parent_exists = true;
-    for (size_t k = 0; k < comps.size(); ++k) {
-        std::string name = narrow(comps[k]);
-        std::string real;
-        std::string dir = cur.empty() ? "/" : cur;
-        bool last = k + 1 == comps.size();
-        if (find_entry(dir == "/" ? "" : cur, name, real)) {
-            cur = cur + "/" + real;
-        } else {
-            if (!last) {
-                out.parent_exists = false;
-                out.host = cur + "/" + name;
-                return st::OBJECT_PATH_NOT_FOUND;
-            }
-            cur = cur + "/" + name;
-            out.host = cur;
-            out.exists = false;
-            return st::SUCCESS;
-        }
+    // Windows' sxs.dll installs assemblies with a service that is not here: who loads it gets ours (driver/sxs), which
+    // passes the rest on to it, by the name pntsxs1.dll.
+    const bool system = drive == u'C' && comps.size() == 3 && (ieq(comps[1], u"System32") || ieq(comps[1], u"SysWOW64"));
+    const bool windows_own = system && ieq(comps[2], u"pntsxs1.dll");
+    if (windows_own) comps[2] = u"sxs.dll";
+    const bool sxs = system && ieq(comps[2], u"sxs.dll");
+
+    // Let the host walk the whole path once when the spelling matches. On a miss
+    // we still need to resolve case and distinguish a missing leaf from a missing parent.
+    std::string cur = volume->host == "/" && !comps.empty() ? "" : volume->host;
+    for (const auto& comp : comps) {
+        cur += '/';
+        cur += narrow(comp);
     }
     if (cur.empty()) cur = "/";
-    struct stat sb;
+    struct stat local;
+    struct stat& sb = info ? *info : local;
+    out.parent_exists = true;
+    bool found = lstat(cur.c_str(), &sb) == 0;
+    if (!found && !comps.empty()) {
+        // Often only the leaf is missing or has different case. If the parent
+        // matches, use its metadata for the directory listing straight away.
+        std::string dir = cur.substr(0, cur.rfind('/'));
+        struct stat parent;
+        bool have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+        if (!have_parent) cur = volume->host;
+        for (size_t k = have_parent ? comps.size() - 1 : 0; k < comps.size(); ++k) {
+            std::string name = narrow(comps[k]);
+            if (!have_parent) {
+                dir = cur == "/" ? "" : cur;
+                cur = dir + "/" + name;
+                found = lstat(cur.c_str(), &sb) == 0;
+                if (found) continue;
+                have_parent = stat(dir.empty() ? "/" : dir.c_str(), &parent) == 0;
+            }
+            std::string real;
+            if (!have_parent || !find_entry(dir, parent, name, real)) {
+                out.host = std::move(cur);
+                out.parent_exists = k + 1 == comps.size();
+                return out.parent_exists ? st::SUCCESS : st::OBJECT_PATH_NOT_FOUND;
+            }
+            cur = dir + "/" + real;
+            have_parent = false;
+            if (k + 1 == comps.size()) found = lstat(cur.c_str(), &sb) == 0;
+        }
+    }
+    Link link;
+    out.link = found && S_ISLNK(sb.st_mode) && read_link(cur, link);
+    out.exists = (found && !S_ISLNK(sb.st_mode)) || stat(cur.c_str(), &sb) == 0;
+    auto redirect = [&](const std::string& ours) {
+        struct stat replacement;
+        if (stat(ours.c_str(), &replacement) == 0) {
+            cur = ours;
+            sb = replacement;
+            out.exists = true;
+        }
+    };
     // Windows' own library for audio devices needs its audio service, and that a sound card's driver:
     // who loads it gets ours (driver/audio).
     // An x64 program gets the x64 ones of our libraries.
     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"SysWOW64") && ieq(comps[2], u"MMDevAPI.dll")) {
         const std::string ours = cur.substr(0, cur.rfind('/') + 1) + "pntaudio.dll";
-        if (stat(ours.c_str(), &sb) == 0) cur = ours;
+        redirect(ours);
     }
     if (drive == u'C' && comps.size() == 3 && ieq(comps[1], u"System32")) {
-        const bool audio = ieq(comps[2], u"MMDevAPI.dll") || (g_ec && ieq(comps[2], u"pntaudio.dll"));
-        if (audio || (g_ec && ieq(comps[2], u"pntd3d.dll"))) {
-            std::string ours = cur.substr(0, cur.rfind('/') + 1) + (audio ? "pntaudio" : "pntd3d") + (g_ec ? "64.dll" : ".dll");
-            if (stat(ours.c_str(), &sb) == 0) cur = ours;
-        }
+        if (ieq(comps[2], u"MMDevAPI.dll")) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec ? "pntaudio64.dll" : "pntaudio.dll"));
+        else if (g_ec && starts_with_i(comps[2], u"pnt")) redirect(cur.substr(0, cur.rfind('.')) + "64.dll");  // if there is one
     }
-    out.host = cur;
-    out.exists = stat(cur.c_str(), &sb) == 0;
+    if (sxs && !windows_own) redirect(cur.substr(0, cur.rfind('/') + 1) + (g_ec && ieq(comps[1], u"System32") ? "pntsxs64.dll" : "pntsxs.dll"));
+    // The Windows Update Agent ends the program that asks it if its other files are missing, as in a root made before 0.2.6:
+    // there, there is no such agent, which programs take for an answer.
+    struct stat agent;
+    if (drive == u'C' && comps.size() == 3 && ieq(comps[2], u"wuapi.dll") && (ieq(comps[1], u"System32") || ieq(comps[1], u"SysWOW64")) &&
+        stat((volume->host + "/Windows/UUS/uusp.json").c_str(), &agent) != 0)
+        out.exists = false;
+    out.host = std::move(cur);
     return st::SUCCESS;
+}
+
+void make_folders(const std::u16string& nt) {
+    ResolvedPath at;
+    do resolve_nt_path(nt, at);  // to the first one that is missing
+    while (!at.exists && mkdir(at.host.c_str(), 0755) == 0);
+}
+
+bool read_link(const std::string& host, Link& out) {
+    char text[4096];
+    const ssize_t n = readlink(host.c_str(), text, sizeof text);
+    if (n < 3 || n == sizeof text) return false;
+    std::string s(text, static_cast<size_t>(n));
+    out = {};
+    if (s.compare(0, 3, "///") == 0) out.tag = kSymbolicLink, s.erase(0, 2);
+    else if (s.compare(0, 2, "//") == 0) out.tag = kJunction, s.erase(0, 1);
+    else if (s.compare(0, 2, "./") == 0) out.tag = kSymbolicLink, out.relative = true, s.erase(0, 2);
+    else return false;
+    out.directory = out.tag == kJunction || s.back() == '/';
+    if (s.size() > 1 && s.back() == '/') s.pop_back();
+    out.target = std::move(s);
+    return true;
+}
+
+bool make_link(const std::string& host, const Link& link) {
+    std::string text = link.relative ? "./" : link.tag == kJunction ? "/" : "//";
+    text += link.target;
+    if (link.directory && link.tag == kSymbolicLink) text += '/';
+    // First beside it: not every file system has links, and then what is there stays.
+    const std::string beside = host + ".pnt-link";
+    ::unlink(beside.c_str());
+    if (symlink(text.c_str(), beside.c_str()) != 0) return false;
+    struct stat sb;
+    if (lstat(host.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && rmdir(host.c_str()) != 0) {
+        const int e = errno;
+        ::unlink(beside.c_str());
+        errno = e;
+        return false;
+    }
+    return rename(beside.c_str(), host.c_str()) == 0;
+}
+
+std::string follow_links(std::string host) {
+    const Volume* v = volume_of(host);
+    size_t at = v ? v->host.size() + 1 : std::string::npos;
+    for (int links = 0; at < host.size();) {
+        const size_t end = std::min(host.find('/', at), host.size());
+        Link link;
+        if (!read_link(host.substr(0, end), link)) {
+            at = end + 1;
+            continue;
+        }
+        if (++links > 40) break;
+        std::string to = link.target;
+        if (link.relative) {
+            to = host.substr(0, at - 1);
+            for (size_t i = 0; i < link.target.size();) {
+                const size_t j = std::min(link.target.find('/', i), link.target.size());
+                const std::string part = link.target.substr(i, j - i);
+                if (part == "..") to.resize(std::min(to.rfind('/'), to.size()));
+                else if (!part.empty() && part != ".") to += "/" + part;
+                i = j + 1;
+            }
+        }
+        host = to + host.substr(end);
+        v = volume_of(host);
+        if (!v) break;
+        at = v->host.size() + 1;
+    }
+    return host;
 }
 
 std::u16string host_to_dos(const std::string& host) {

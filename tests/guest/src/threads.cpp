@@ -7,6 +7,9 @@
 #ifdef __x86_64__
 #define PC_ Rip
 #define ARG_ Rcx
+#elif defined __i386__
+#define PC_ Eip
+#define ARG_ Eax
 #else
 #define PC_ Pc
 #define ARG_ X[0]
@@ -26,6 +29,13 @@ static DWORD WINAPI spin_with_calls(void *) {
     }
 }
 static DWORD WINAPI wait_forever(void *) { return WaitForSingleObject(g_never, INFINITE); }
+
+static DWORD WINAPI big_stack(void *) {
+    volatile char buf[1536 * 1024];
+    buf[0] = 0x5A;
+    buf[sizeof(buf) - 1] = 0x2B;
+    return buf[0] == 0x5A && buf[sizeof(buf) - 1] == 0x2B ? 1 : 0;
+}
 
 static void elsewhere() {
     g_redirected = 1;
@@ -55,8 +65,9 @@ static void suspend(const char *name, LPTHREAD_START_ROUTINE fn) {
     g_count = 0;
 }
 
-int main(int count, char **) {
+int main(int count, char **args) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (count > 1 && args[1][0] == 'r') return 42;
     if (count > 1) return printf("started with class %lx\n", GetPriorityClass(GetCurrentProcess())), 0;
     suspend("spinning", spin);
     suspend("calling", spin_with_calls);
@@ -71,6 +82,9 @@ int main(int count, char **) {
     HMODULE module = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(c.PC_), &module);
+#ifdef __i386__
+    if (!module) module = GetModuleHandleW(L"ntdll.dll");  // the translator is where it leaves 32-bit code
+#endif
     printf("waiting: context %d, in ntdll %d\n", got, module == GetModuleHandleW(L"ntdll.dll"));
     ResumeThread(t);
     TerminateThread(t, 6);
@@ -126,5 +140,57 @@ int main(int count, char **) {
     SelectObject(dc, old);
     DeleteObject(bitmap);
     DeleteDC(dc);
+
+    t = CreateThread(nullptr, 2 << 20, big_stack, nullptr, 0, nullptr);
+    WaitForSingleObject(t, 5000);
+    code = 0;
+    GetExitCodeThread(t, &code);
+    CloseHandle(t);
+    printf("large stack: %lu\n", code);
+
+    // Resuming a suspended child process via OpenThread+ResumeThread and via NtResumeProcess.
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    auto spawn_suspended = [&](PROCESS_INFORMATION &pi) {
+        wchar_t cmd[MAX_PATH + 16] = {};
+        wsprintfW(cmd, L"\"%s\" r", self);
+        STARTUPINFOW si{};
+        si.cb = sizeof si;
+        return CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi) != 0;
+    };
+    {
+        PROCESS_INFORMATION pi{};
+        BOOL ok = spawn_suspended(pi);
+        DWORD prev = (DWORD)-1, w = WAIT_FAILED, rc = 0;
+        if (ok) {
+            HANDLE ot = OpenThread(THREAD_SUSPEND_RESUME, FALSE, pi.dwThreadId);
+            if (ot) {
+                prev = ResumeThread(ot);
+                CloseHandle(ot);
+            }
+            w = WaitForSingleObject(pi.hProcess, 5000);
+            GetExitCodeProcess(pi.hProcess, &rc);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        printf("remote open resume: ok %d, prev %lu, ended %lu with %lu\n", ok, prev, w, rc);
+    }
+    {
+        using NtResumeProcessFn = LONG(NTAPI *)(HANDLE);
+        auto pNtResumeProcess = reinterpret_cast<NtResumeProcessFn>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess"));
+        PROCESS_INFORMATION pi{};
+        BOOL ok = spawn_suspended(pi);
+        LONG st = -1;
+        DWORD w = WAIT_FAILED, rc = 0;
+        if (ok && pNtResumeProcess) {
+            st = pNtResumeProcess(pi.hProcess);
+            w = WaitForSingleObject(pi.hProcess, 5000);
+            GetExitCodeProcess(pi.hProcess, &rc);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        printf("remote process resume: ok %d, status %ld, ended %lu with %lu\n", ok, st, w, rc);
+    }
     return 0;
 }

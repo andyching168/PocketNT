@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,7 +18,7 @@ struct BootConfig {
     u32 build = 26100;
     u32 cpus = 1;
     i32 screen_w = 1280, screen_h = 800;  // the display win32k draws on
-    u32 dpi = 96;                         // and its DPI, the same for as long as the session lasts
+    u32 dpi = 96;                         // and its initial DPI
 };
 extern BootConfig g_config;
 
@@ -26,13 +27,16 @@ extern BootConfig g_config;
 // Joins arguments into a command line, quoting as the C runtime parses it.
 std::u16string command_line(const std::vector<std::u16string>& argv);
 
-// ACTIVATION_CONTEXT_DATA with the common controls, and the assemblies next to the program its manifest
-// names (sxs.cpp).
+// ACTIVATION_CONTEXT_DATA with the common controls, the assemblies next to the program its manifest names, and
+// the shared ones (sxs.cpp).
 std::vector<u8> default_activation_context(const std::u16string& program, u64 base);
 
 std::shared_ptr<Section> open_image_section(const std::u16string& nt_path, NTSTATUS& status);
 u64 system_time_100ns();
+u64 shown_time_100ns();  // as programs read it: up to a step behind
+bool deadline_of(u64 timeout_ptr, std::chrono::steady_clock::time_point& out);  // of an NT timeout; false: none
 u64 interrupt_time_100ns();
+u32 tick_count();
 // What QueryPerformanceCounter tells: the processor's counter, which ntdll reads by itself. Where the firmware has not
 // said how fast that is, it is a clock of 10 MHz, and a system call.
 inline u64 counter_frequency() {

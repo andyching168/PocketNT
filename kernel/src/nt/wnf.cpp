@@ -11,6 +11,8 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "nsi.hpp"
+#include "wnf.hpp"
 
 namespace pn {
 
@@ -21,6 +23,14 @@ namespace {
 constexpr u32 kDataAvailable = 1;
 constexpr u32 kMaxData = 0x1000;
 constexpr u64 kNameKey = 0x41C64E6DA3BC0074ull;  // names go around scrambled with this
+// How well connected the network is, 8 bytes: flags (0x20: the internet), what it costs (NLM_CONNECTION_COST, 1: nothing).
+// GetNetworkConnectivityHint reads it. The service that says it goes by tables of the network store's that there are not.
+constexpr u64 kConnectivity = 0x418B0223A3BC2075ull;
+constexpr u32 kConnected[2] = {0x20, 1};
+bool online() {
+    auto all = interfaces();
+    return std::any_of(all.begin(), all.end(), [](auto& i) { return i.gateway; });
+}
 constexpr NTSTATUS kNoMoreEntries = 0x8000001A;
 
 struct WnfState {
@@ -91,18 +101,13 @@ NTSYS(NtSetWnfProcessNotificationEvent) {
     return st::SUCCESS;
 }
 
-// NtUpdateWnfStateData(name, data, size, type, scope, matching stamp, check stamp)
-NTSYS(NtUpdateWnfStateData) {
-    u64 name = *gp<u64>(c.arg(0));
-    u32 size = c.arg(1) ? c.arg32(2) : 0;
-    if (size > kMaxData) return st::INVALID_PARAMETER;
+NTSTATUS wnf_publish(u64 name, const u8* data, u32 size, const u32* stamp) {
     bool self = false;
     {
         Shared& sh = shared();
         ke::Guard g;
         WnfState& state = sh.states[name];
-        if (c.arg32(6) && c.arg32(5) != state.stamp) return st::UNSUCCESSFUL;
-        const u8* data = gp<u8>(c.arg(1));
+        if (stamp && *stamp != state.stamp) return st::UNSUCCESSFUL;
         state.data.assign(data, data + size);
         ++state.stamp;
         PN_TRACE("    state %llx: %u bytes, change %u", (unsigned long long)name, size, state.stamp);
@@ -128,9 +133,46 @@ NTSYS(NtUpdateWnfStateData) {
     return st::SUCCESS;
 }
 
+u64 wnf_new_name(u32 lifetime, u32 scope) {
+    Shared& sh = shared();
+    ke::Guard g;
+    const u64 name = (1 | (lifetime & 3) << 4 | (scope & 15) << 6 | static_cast<u64>(sh.next_name++) << 11) ^ kNameKey;
+    sh.states[name];
+    return name;
+}
+
+void wnf_forget(u64 name) {
+    Shared& sh = shared();
+    ke::Guard g;
+    sh.states.erase(name);
+}
+
+u64 wnf_name(u32 number) { return static_cast<u32>((1 | number << 11) ^ kNameKey); }
+
+void wnf_set(u64 name, const void* data, u32 size) {
+    auto* bytes = static_cast<const u8*>(data);
+    {
+        Shared& sh = shared();
+        ke::Guard g;
+        const WnfState& state = sh.states[name];
+        if (state.stamp && std::equal(state.data.begin(), state.data.end(), bytes, bytes + size)) return;
+    }
+    wnf_publish(name, bytes, size);
+}
+
+// NtUpdateWnfStateData(name, data, size, type, scope, matching stamp, check stamp)
+NTSYS(NtUpdateWnfStateData) {
+    const u64 name = *gp<u64>(c.arg(0));
+    const u32 size = c.arg(1) ? c.arg32(2) : 0, stamp = c.arg32(5);
+    if (size > kMaxData) return st::INVALID_PARAMETER;
+    const bool replace = name == kConnectivity && size == sizeof kConnected && !*gp<u32>(c.arg(1)) && online();
+    return wnf_publish(name, replace ? reinterpret_cast<const u8*>(kConnected) : gp<u8>(c.arg(1)), size, c.arg32(6) ? &stamp : nullptr);
+}
+
 // NtQueryWnfStateData(name, type, scope, stamp*, buffer, size*)
 NTSYS(NtQueryWnfStateData) {
     if (!c.arg(5) || !c.arg(3)) return st::INVALID_PARAMETER;
+    const bool connected = *gp<u64>(c.arg(0)) == kConnectivity && *gp<u32>(c.arg(5)) >= sizeof kConnected && online();
     Shared& sh = shared();
     ke::Guard g;
     auto& states = sh.states;
@@ -138,6 +180,11 @@ NTSYS(NtQueryWnfStateData) {
     u32 room = *gp<u32>(c.arg(5)), size = it == states.end() ? 0 : static_cast<u32>(it->second.data.size());
     *gp<u32>(c.arg(5)) = size;
     *gp<u32>(c.arg(3)) = it == states.end() ? 0 : it->second.stamp;
+    if (!size && connected) {  // asked before the service has said it
+        *gp<u32>(c.arg(5)) = sizeof kConnected;
+        std::memcpy(gp<void>(c.arg(4)), kConnected, sizeof kConnected);
+        return st::SUCCESS;
+    }
     if (size > room) return st::BUFFER_TOO_SMALL;
     if (size) std::memcpy(gp<void>(c.arg(4)), it->second.data.data(), size);
     return st::SUCCESS;
@@ -220,18 +267,12 @@ NTSYS(NtGetCompleteWnfStateSubscription) {
 
 // NtCreateWnfStateName(name*, lifetime, scope, permanent data, type, max size, security)
 NTSYS(NtCreateWnfStateName) {
-    Shared& sh = shared();
-    ke::Guard g;
-    u64 name = 1 | (c.arg32(1) & 3) << 4 | (c.arg32(2) & 15) << 6 | static_cast<u64>(sh.next_name++) << 11;
-    *gp<u64>(c.arg(0)) = name ^ kNameKey;
-    sh.states[name ^ kNameKey];
+    *gp<u64>(c.arg(0)) = wnf_new_name(c.arg32(1), c.arg32(2));
     return st::SUCCESS;
 }
 
 NTSYS(NtDeleteWnfStateName) {
-    Shared& sh = shared();
-    ke::Guard g;
-    sh.states.erase(*gp<u64>(c.arg(0)));
+    wnf_forget(*gp<u64>(c.arg(0)));
     return st::SUCCESS;
 }
 

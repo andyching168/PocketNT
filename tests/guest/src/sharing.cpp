@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <initializer_list>
 
 static const wchar_t kFile[] = L"c:\\t\\sharing.txt", kOther[] = L"c:\\t\\sharing2.txt";
 static const DWORD R = GENERIC_READ, W = GENERIC_WRITE, SR = FILE_SHARE_READ, SW = FILE_SHARE_WRITE, SD = FILE_SHARE_DELETE;
@@ -46,6 +47,13 @@ int main(int argc, char **) {
     if (argc > 1) return open(R, SR | SW | SD) == INVALID_HANDLE_VALUE ? static_cast<int>(GetLastError()) : 0;
     setvbuf(stdout, nullptr, _IONBF, 0);
     make(kFile);
+    for (const wchar_t *path : {L"c:\\t\\SHARING.TXT", L"c:\\T\\Sharing.txt", L"c:\\t\\sharing.txt.missing", L"c:\\t\\sharing.missing\\file"}) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (GetFileAttributesExW(path, GetFileExInfoStandard, &data))
+            printf("size: %lu\n", data.nFileSizeLow);
+        else
+            printf("lookup error: %lu\n", GetLastError());
+    }
     second("read, both share reading", R, SR, R, SR);
     second("read, the first shares nothing", R, 0, R, SR | SW | SD);
     second("read, the second shares nothing", R, SR, R, 0);
@@ -73,6 +81,28 @@ int main(int argc, char **) {
     second("read next to the lock", R, SR, R, SR);
     removal("while it is open");
     CloseHandle(h);
+
+    // Same handle: exclusive then shared lock, downgraded atomically on first unlock.
+    {
+        HANDLE a = open(R | W, SR | SW), b = open(R | W, SR | SW);
+        OVERLAPPED ov{};
+        BOOL ex1 = LockFileEx(a, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov);
+        BOOL sh1 = LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+        BOOL b_sh_before = LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+        UnlockFileEx(a, 0, 1, 0, &ov);
+        BOOL b_sh_after = LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+        if (b_sh_after) UnlockFileEx(b, 0, 1, 0, &ov);
+        BOOL b_ex_after = LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov);
+        UnlockFileEx(a, 0, 1, 0, &ov);
+        BOOL b_ex_final = LockFileEx(b, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov);
+        if (b_ex_final) UnlockFileEx(b, 0, 1, 0, &ov);
+        BOOL sh_up = LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+        BOOL ex_up = LockFileEx(a, LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov);
+        if (sh_up) UnlockFileEx(a, 0, 1, 0, &ov);
+        printf("downgrade lock: %d %d %d %d %d, upgrade denied: %d\n", ex1 && sh1, b_sh_before, b_sh_after, b_ex_after, b_ex_final, sh_up && !ex_up);
+        CloseHandle(b);
+        CloseHandle(a);
+    }
 
     h = open(R, SR | SW | SD);
     HANDLE map = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -107,6 +137,18 @@ int main(int argc, char **) {
     DWORD n;
     ReadFile(h, text, 10, &n, nullptr);
     printf("the file has '%s'\n", text);
+
+    // What is written to a page that has become one to copy stays in this view.
+    char *q = static_cast<char *>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+    DWORD was = 0;
+    const BOOL copies = VirtualProtect(q, 1, PAGE_WRITECOPY, &was);
+    q[0] = 'X';
+    printf("a page to copy: %d, was %lx, this view has '%c', the other '%c'", copies, was, q[0], p[0]);
+    UnmapViewOfFile(q);
+    text[0] = 0;
+    SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+    ReadFile(h, text, 1, &n, nullptr);
+    printf(", the file '%c'\n", text[0]);
     UnmapViewOfFile(p);
     CloseHandle(map);
     CloseHandle(h);

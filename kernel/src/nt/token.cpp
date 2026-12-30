@@ -160,10 +160,17 @@ u32 integrity(const Token& t) {
     constexpr u32 lower[] = {0, 0x2000, 0x1000, 0};
     return t.trust ? lower[t.trust] : t.account == Account::User ? 0x3000 : 0x4000;
 }
+// What a program sees as the groups: the level of trust is the last of them.
+std::vector<Group> shown_groups(const Token& t) {
+    auto all = groups_of(t);
+    all.push_back({16, 1, {integrity(t)}, 0x60});  // SE_GROUP_INTEGRITY | SE_GROUP_INTEGRITY_ENABLED
+    return all;
+}
 
 std::shared_ptr<Token> make_token(u64 state) {
     auto t = std::make_shared<Token>();
     t->account = static_cast<Account>(state & 0xF);
+    t->session = token_session(state);
     t->impersonation = state >> 4 & 1;
     t->level = state >> 5 & 3;
     t->bare = state >> 7 & 1;
@@ -179,10 +186,10 @@ u64 token_state(Object* o) {
     auto* t = static_cast<Token*>(o);
     return static_cast<u64>(t->account) | u64(t->impersonation) << 4 | u64(t->level & 3) << 5 | u64(t->bare) << 7 | t->enabled << 8 |
            u64(t->trust & 3) << 45 | u64(t->limited) << 47 |
-           u64(t->logon) << kLogonShift;
+           u64(t->logon) << kLogonShift | (t->session == 0 ? kSessionZero : 0);
 }
 
-u64 system_token_state() { return 1 | 2 << 5 | 0x1FFFFFFFFCull << 8; }
+u64 system_token_state(u32 session) { return 1 | 2 << 5 | 0x1FFFFFFFFCull << 8 | (session == 0 ? kSessionZero : 0); }
 u64 user_token_state() { return kDefaultEnabled << 8 | 2 << 5; }
 
 std::shared_ptr<Token> process_token() {
@@ -225,7 +232,7 @@ u32 write_account_sid(u64 at, Account a) {
 static NTSTATUS open_process_token(u64 h, u32 access, u64 out) {
     std::shared_ptr<Token> t;
     if (auto p = remote_process(h)) {
-        t = make_token(p->cell ? p->cell->token : token_state(process_token().get()));
+        t = make_token(p->cell ? p->cell->token : system_token_state(p->session));
     } else {
         t = process_token();
     }
@@ -310,7 +317,7 @@ NTSYS(NtQueryInformationToken) {
             std::memcpy(gp<void>(buf + hdr), sid, n);
             return st::SUCCESS;
         }
-        case 2: return groups(groups_of(*t));
+        case 2: return groups(shown_groups(*t));  // TokenGroups
         case 28: {  // TokenLogonSid
             for (auto& g : groups_of(*t))
                 if ((g.attributes & 0xC0000000) == 0xC0000000) return groups({g});
@@ -352,20 +359,21 @@ NTSYS(NtQueryInformationToken) {
             std::memset(gp<void>(buf), 0, 0x38);
             *gp<u64>(buf) = t->id;
             // If the user could not be logged on, lsass knows of no session of theirs: for it and the other
-            // services the user's credentials are then those of the system's session.
-            static const bool service = fcntl(win32k::kLivenessFd, F_GETFD) < 0;
-            *gp<u64>(buf + 8) = service && !t->logon && t->account == Account::User && !logons().user ? 0x3E7 : logon_id(*t);
+            // services the user's credentials are then those of the system's session. The loader of the visual style needs
+            // that session's always: with the user's it gives up, and Task Manager doesn't start without the style.
+            static const bool service = fcntl(win32k::kLivenessFd, F_GETFD) < 0, loader = win32k::theme_loader();
+            *gp<u64>(buf + 8) = service && !t->logon && t->account == Account::User && (loader || !logons().user) ? 0x3E7 : logon_id(*t);
             *gp<u64>(buf + 0x10) = 0x7FFFFFFFFFFFFFFFull;  // ExpirationTime
             *gp<u32>(buf + 0x18) = t->impersonation ? 2 : 1;
             *gp<u32>(buf + 0x1C) = t->impersonation ? t->level : 0;
-            *gp<u32>(buf + 0x28) = static_cast<u32>(groups_of(*t).size());
+            *gp<u32>(buf + 0x28) = static_cast<u32>(shown_groups(*t).size());
             *gp<u32>(buf + 0x2C) = static_cast<u32>(std::popcount(held(*t)));
             *gp<u64>(buf + 0x30) = t->id;  // ModifiedId
             return st::SUCCESS;
         }
-        case 12: return put32(1);  // TokenSessionId: there is one session
+        case 12: return put32(t->session);  // TokenSessionId
         case 13: {  // TokenGroupsAndPrivileges
-            auto g = groups_of(*t);
+            auto g = shown_groups(*t);
             u32 n = static_cast<u32>(g.size()), privileges = static_cast<u32>(std::popcount(held(*t))), sids = 16 * n;
             for (auto& x : g) sids += 8 + 4u * x.count;
             if (!need(0x38 + sids + 12 * privileges)) return st::BUFFER_TOO_SMALL;
@@ -437,18 +445,28 @@ u32 generic_rights(u32 m, const u32* gm) {
     return r;
 }
 
+static u32 rights_given(u32 mask, const u32* gm) { return mask & 0x02000000 /*MAXIMUM_ALLOWED*/ ? gm[3] : generic_rights(mask, gm); }
+
 u32 file_rights(u32 mask) {
     static constexpr u32 kFile[] = {0x120089, 0x120116, 0x1200A0, 0x1F01FF};
-    return mask & 0x02000000 /*MAXIMUM_ALLOWED*/ ? kFile[3] : generic_rights(mask, kFile);
+    return rights_given(mask, kFile);
+}
+
+u32 key_rights(u32 mask) {
+    static constexpr u32 kKey[] = {0x20019, 0x20006, 0x20019, 0xF003F};
+    return rights_given(mask, kKey) | (mask & 0x300);  // KEY_WOW64_64KEY, KEY_WOW64_32KEY
 }
 
 // ~0 is anything.
-u32 allowed_access(u64 sd, const Token& who, const u32* gm) {
+// self: whom PRINCIPAL_SELF, S-1-5-10, stands for in this descriptor.
+u32 allowed_access(u64 sd, const Token& who, const u32* gm, u64 self) {
     auto mine = groups_of(who);
     u8 user[28];
     write_account_sid(reinterpret_cast<u64>(user), who.account);
     auto is_mine = [&](u64 sid, u32 counts = 4 /*SE_GROUP_ENABLED*/) {
         if (!sid) return false;
+        static constexpr u8 principal_self[12] = {1, 1, 0, 0, 0, 0, 0, 5, 10};
+        if (self && !std::memcmp(gp<void>(sid), principal_self, sizeof principal_self)) sid = self;
         if (user[1] == *gp<u8>(sid + 1) && std::memcmp(user, gp<void>(sid), 8 + 4 * user[1]) == 0) return true;
         for (auto& g : mine)
             if (g.attributes & counts && g.authority == *gp<u8>(sid + 7) && g.count == *gp<u8>(sid + 1) &&
@@ -484,7 +502,7 @@ u32 allowed_access(u64 sd, const Token& who, const u32* gm) {
 // NtAccessCheck(SecurityDescriptor, Token, DesiredAccess, GenericMapping, PrivilegeSet,
 //               PrivilegeSetLength, GrantedAccess, AccessStatus)
 // Programs use it to ask what a token may do, and whether it is in a group (CheckTokenMembership).
-static NTSTATUS access_check(Call& c, u64 sd, u64 token, u32 desired, u64 map, u64 granted, u64 status) {
+static NTSTATUS access_check(Call& c, u64 sd, u64 token, u32 desired, u64 map, u64 granted, u64 status, u64 self = 0) {
     if (!sd || !map || !granted || !status) return st::ACCESS_VIOLATION;
     std::shared_ptr<Token> who;
     if (token) {
@@ -495,7 +513,7 @@ static NTSTATUS access_check(Call& c, u64 sd, u64 token, u32 desired, u64 map, u
         who = effective_token();
     }
     const u32* gm = gp<u32>(map);  // GenericRead, Write, Execute, All
-    u32 asked = generic_rights(desired, gm), allowed = allowed_access(sd, *who, gm);
+    u32 asked = generic_rights(desired, gm), allowed = allowed_access(sd, *who, gm, self);
     bool maximum = asked & 0x02000000;
     asked &= ~0x02000000u;
     u32 got = maximum ? (allowed == ~0u ? gm[3] | asked : allowed) : asked;
@@ -521,7 +539,18 @@ NTSYS(NtAccessCheck) {
 //                     ListLength, GenericMapping, PrivilegeSet, Length, GrantedAccess, AccessStatus)
 NTSYS(NtAccessCheckByType) {
     no_privileges(c.arg(7), c.arg(8));
-    return access_check(c, c.arg(0), c.arg(2), c.arg32(3), c.arg(6), c.arg(9), c.arg(10));
+    return access_check(c, c.arg(0), c.arg(2), c.arg32(3), c.arg(6), c.arg(9), c.arg(10), c.arg(1));
+}
+
+// NtAccessCheckByTypeResultList: the same, with an answer for each of the list. Rights for single objects of it are not told apart.
+NTSYS(NtAccessCheckByTypeResultList) {
+    no_privileges(c.arg(7), c.arg(8));
+    NTSTATUS s = access_check(c, c.arg(0), c.arg(2), c.arg32(3), c.arg(6), c.arg(9), c.arg(10), c.arg(1));
+    for (u32 i = 1; nt_success(s) && i < c.arg32(5); ++i) {
+        gp<u32>(c.arg(9))[i] = *gp<u32>(c.arg(9));
+        gp<u32>(c.arg(10))[i] = *gp<u32>(c.arg(10));
+    }
+    return s;
 }
 
 // The versions that also write to the security log, of which there is none.
@@ -537,7 +566,7 @@ NTSYS(NtAccessCheckAndAuditAlarm) {
 //                                  GenericMapping, ObjectCreation, GrantedAccess, AccessStatus, GenerateOnClose)
 NTSYS(NtAccessCheckByTypeAndAuditAlarm) {
     if (c.arg(15)) *gp<u8>(c.arg(15)) = 0;
-    return access_check(c, c.arg(4), 0, c.arg32(6), c.arg(11), c.arg(13), c.arg(14));
+    return access_check(c, c.arg(4), 0, c.arg32(6), c.arg(11), c.arg(13), c.arg(14), c.arg(5));
 }
 NTSYS(NtOpenObjectAuditAlarm) { return st::SUCCESS; }
 NTSYS(NtCloseObjectAuditAlarm) { return st::SUCCESS; }
@@ -563,6 +592,7 @@ static NTSTATUS create_token(Call& c) {
         else if (rid == 19) t->account = Account::LocalService;
         else if (rid == 20) t->account = Account::NetworkService;
     }
+    t->session = t->account == Account::User ? 1 : 0;
     std::vector<Group> list;
     if (groups)
         for (u32 i = 0; i < *gp<u32>(groups); ++i) {
@@ -661,7 +691,17 @@ NTSYS(NtSetInformationToken) {
     NTSTATUS s;
     auto t = token_of(c, c.arg(0), s);
     if (!t) return s;
-    if (c.arg32(1) == 25) {  // TokenIntegrityLevel, a SID_AND_ATTRIBUTES. Others stay as they are.
+    if (c.arg32(1) == 12) {  // TokenSessionId: what is started with the token is in that session.
+        if (c.arg32(3) != sizeof(u32)) return st::INFO_LENGTH_MISMATCH;
+        if (!AddressSpace::get().readable(c.arg(2), sizeof(u32))) return st::ACCESS_VIOLATION;
+        const u32 to = *gp<u32>(c.arg(2));
+        if (to == t->session) return st::SUCCESS;
+        if (effective_token()->account != Account::System) return st::PRIVILEGE_NOT_HELD;
+        if (to > 1) return st::INVALID_PARAMETER;
+        t->session = to;  // lsass does so with the token of who logs on
+        return st::SUCCESS;
+    }
+    if (c.arg32(1) == 25) {  // TokenIntegrityLevel
         Group g;
         if (c.arg32(3) < 16 || !read_group(*gp<u64>(c.arg(2)), 0, g) || g.authority != 16 || g.count != 1) return st::INVALID_PARAMETER;
         if (g.subs[0] < integrity(*t)) t->trust = g.subs[0] < 0x1000 ? 3 : g.subs[0] < 0x2000 ? 2 : g.subs[0] < 0x3000 ? 1 : t->trust;

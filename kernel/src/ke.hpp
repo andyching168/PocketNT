@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "hostinfo.hpp"
 #include "image.hpp"
 #include "object.hpp"
 #include "spawn.hpp"
@@ -39,6 +40,7 @@ struct Job {
     Job* parent = nullptr;  // the job its processes were in before
     alignas(8) u8 limits[144] = {};  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
     u32 ui = 0, total = 0, active = 0, terminated = 0;
+    HostUsage used;  // by its processes that have ended
     bool port = false;
     std::atomic<u32> posted{0};  // messages ever; the last ones are in the ring
     struct {
@@ -73,6 +75,9 @@ struct Cell {
     i32 host_pid = 0;
     u64 token = 0;  // token_state() of what it runs with
     u8 protection = 0;
+    u64 ended = 0;  // when, and what it and its first thread had used by then
+    HostUsage used;
+    HostThread main_used;
     SectionImageInformation info{};
     sstring command_line;
     Cell* wnf_event = nullptr;  // set when a state it subscribed to changed (nt/wnf.cpp)
@@ -98,6 +103,9 @@ void attach(u64 parent_pid);
 void start();
 // It ends: what it held goes. The host does the same for processes that died.
 void detach(u32 status);
+// It is about to end: what it has used is noted while Linux still knows it. Call with the lock held.
+void keep_usage(Cell* process);
+void add_usage(HostUsage& to, const HostUsage& u);
 void reap_dead();
 // When the phone started. Worked out once: programs know a process by its id and the time it began, which must not differ
 // from one question to the next.
@@ -151,13 +159,14 @@ void unref(Job* job);
 // Processes. By their Windows process id; null if there is none (any more).
 std::shared_ptr<Process> open_process(u64 pid, bool ended = false);  // ended: also one that is only held
 // System processes whose work the kernel does. They only have a name and an id.
+constexpr u32 csrss_pid(u32 session) { return session ? 0x38 : 0x28; }
 struct StandIn {
     u64 pid, parent;
     u32 session;
     const char16_t* name;
 };
-inline constexpr StandIn stand_ins[] = {{4, 0, 0, u"System"},      {0x20, 4, 0, u"smss.exe"},   {0x28, 0x20, 0, u"csrss.exe"},
-                                        {0x30, 0x20, 0, u"wininit.exe"}, {0x38, 0x20, 1, u"csrss.exe"}, {0x40, 0x20, 1, u"winlogon.exe"}};
+inline constexpr StandIn stand_ins[] = {{4, 0, 0, u"System"},      {0x20, 4, 0, u"smss.exe"},   {csrss_pid(0), 0x20, 0, u"csrss.exe"},
+                                        {0x30, 0x20, 0, u"wininit.exe"}, {csrss_pid(1), 0x20, 1, u"csrss.exe"}, {0x40, 0x20, 1, u"winlogon.exe"}};
 // Makes a child's object the proxy of its process.
 void adopt_process(u64 pid, const std::shared_ptr<Process>& p);
 std::vector<Cell*> processes();  // Guard held

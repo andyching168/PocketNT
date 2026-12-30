@@ -1240,13 +1240,17 @@ void handle_view_line(ViewWin* w, const std::string& line, int& pending_fd) {
             int fd = pending_fd;
             pending_fd = -1;
             attach_frame(w, fd, fw, fh, stride, header);
+            send_win(w, "g");
         }
     } else if (line[0] == 'd') {
         int x = 0, y = 0, dw = 0, dh = 0;
-        if (std::sscanf(line.c_str() + 1, "%d %d %d %d", &x, &y, &dw, &dh) == 4 && w->buffer && w->configured && w->surface) {
-            wl_surface_attach(w->surface, w->buffer, 0, 0);
-            wl_surface_damage_buffer(w->surface, x, y, dw, dh);
-            wl_surface_commit(w->surface);
+        if (std::sscanf(line.c_str() + 1, "%d %d %d %d", &x, &y, &dw, &dh) == 4) {
+            if (w->buffer && w->configured && w->surface) {
+                wl_surface_attach(w->surface, w->buffer, 0, 0);
+                wl_surface_damage_buffer(w->surface, x, y, dw, dh);
+                wl_surface_commit(w->surface);
+            }
+            send_win(w, "g");
         }
     } else if (line[0] == 'e') {
         w->closing = true;

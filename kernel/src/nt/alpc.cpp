@@ -14,6 +14,7 @@
 #include "accounts.hpp"
 #include "alpc.hpp"
 
+#include <set>
 #include <unistd.h>
 
 #include <algorithm>
@@ -46,11 +47,12 @@ struct Port {
     bool disconnected = false;
     u64 context = 0;  // PortContext, the server's name for a client; both ends keep it
     u32 flags = 0;
+    u32 server_session = 0;  // owner of the connection port, independent of impersonation
     u64 max_message = 0;
     sdeque<AlpcMessage*> queue;
     u32 arrivals = 0;  // that went into the queue
     u32 answers = 0;   // that a thread was waiting for
-    u32 taken = 0;     // of a client port: what the server took from its queue that came from here
+    u32 taken[2] = {};  // of a client port: how many were taken from a queue, [0] of those to here, [1] of those from here
     u64 pid = 0, tid = 0;  // who connected
     u64 token = 0;         // and as whom
     bool dynamic = false;  // no: as whom each message is sent
@@ -293,7 +295,7 @@ void stand_in_receive(AlpcMessage* m) {
         if (p->accepted <= 0) PN_INFO("[port] the session manager service refused process %llx", (unsigned long long)p->pid);
         else if (p->stand_in == Port::Csrss) stand_in_ask(p, {});
         else stand_in_bind(p);
-    } else if (m->type == LPC_PORT_CLOSED) {
+    } else if (m->type == LPC_PORT_CLOSED || m->type == LPC_CANCELED) {
     } else if (p->stand_in == Port::Csrss) {
         PN_TRACE("    session %u is told %u", p->pid == 0x28 ? 0 : 1, get32(m, pm::Size + 4));
         stand_in_ask(p, {m->data.begin(), m->data.end()});
@@ -322,6 +324,18 @@ void announce_close(Port* client, bool to_server) {
     deliver(m);
 }
 
+// Nobody will answer this message: its sender gets it back, marked so. By that rpcrt4 lets a call fail if no thread waits for the
+// answer in the system call itself. That the connection has ended tells it nothing about its calls.
+void give_back(AlpcMessage* m) {
+    if (Port* q = queue_port(m)) std::erase(q->queue, m);
+    m->to_server = !m->to_server;
+    m->type = LPC_CANCELED;
+    m->final = true;
+    m->view = 0;
+    m->attached.clear();
+    deliver(m);
+}
+
 // Ends a connection: what waits for the other side fails.
 void disconnect(Port* p) {
     if (p->kind == Port::Connection || p->disconnected) return;
@@ -335,6 +349,8 @@ void disconnect(Port* p) {
     for (AlpcMessage* m : of) {
         if (m->waited[0] || m->waited[1]) {
             if (!m->arrived) m->failed = true;
+        } else if (m->type == LPC_REQUEST && m->to_server == (p->kind == Port::Server)) {
+            give_back(m);
         } else if (Port* q = queue_port(m); !q || std::find(q->queue.begin(), q->queue.end(), m) == q->queue.end()) {
             destroy(m);  // waited for an answer that no one will give
         }
@@ -665,14 +681,6 @@ void give(Port* p, Incoming& in, u64 msg, u64 attrs, bool brief) {
     *gp<u32>(attrs + 4) = valid;
 }
 
-bool deadline_of(u64 timeout_ptr, Clock::time_point& out) {
-    if (!timeout_ptr) return false;
-    int64_t t = *gp<int64_t>(timeout_ptr);
-    int64_t rel = t < 0 ? -t : std::max<int64_t>(0, t - static_cast<int64_t>(system_time_100ns()));
-    out = Clock::now() + std::chrono::nanoseconds(rel * 100);
-    return true;
-}
-
 // Waits until ready() (called under both locks) is true. PENDING while it is not.
 template <typename F>
 NTSTATUS wait_until(Call& c, u64 timeout_ptr, bool alertable, F ready) {
@@ -770,7 +778,7 @@ std::shared_ptr<Object> connect_monitor(bool power) {
         p->connection->refs++;
         p->pid = 4;
         p->tid = 8;
-        p->token = 1;  // the system
+        p->token = system_token_state();
         p->cell = ke::new_port_cell();  // no process holds it, so it stays
         p->cell->port = p;
         AlpcMessage* m = new_message(p, true);
@@ -819,7 +827,7 @@ void stand_in_connect(u64 pid, Port::StandIn as) {
         p->connection->refs++;
         p->pid = pid;
         p->tid = pid + 4;
-        p->token = as == Port::Logon ? user_token_state() : system_token_state();
+        p->token = as == Port::Logon ? user_token_state() : system_token_state(pid == ke::csrss_pid(0) ? 0 : 1);
         p->cell = ke::new_port_cell();  // no process holds it, so it stays
         p->cell->port = p;
         AlpcMessage* m = new_message(p, true);
@@ -863,8 +871,8 @@ NTSTATUS sessions_send(Call& c) {
         if (*gp<u32>(recv + 0x30) == ~0u) *gp<u32>(recv + 0x30) = 1;  // the only one with a user
         bool user = *gp<u32>(recv + 0x30) != 0;
         *gp<u64>(recv + 0x138) = user ? 0x40 : 0x30;
-        *gp<u64>(recv + 0x140) = user ? 0x38 : 0x28;
-        std::thread(stand_in_connect, user ? 0x38 : 0x28, Port::Csrss).detach();
+        *gp<u64>(recv + 0x140) = ke::csrss_pid(user);
+        std::thread(stand_in_connect, ke::csrss_pid(user), Port::Csrss).detach();
         if (user) std::thread(stand_in_connect, 0x40, Port::Terminal).detach();
     }
     return st::SUCCESS;
@@ -882,20 +890,34 @@ bool wait_for_service(const std::u16string& name) {
     if (!com && port != u"NTSVCS" && port != u"LSAPOLICYLOOKUP" && port != u"LSARPC_ENDPOINT" && port != u"LSASSPIRPC" &&
         port != u"SAMSS LPC" && port != u"PROTECTED_STORAGE" && port != u"UMPO" && port != u"LSMAPI" && port != u"EVENTLOG" && port != u"DNSRESOLVER")
         return false;
-    // Who asks lsass about the user has to find the user logged on.
-    bool accounts = port == u"LSAPOLICYLOOKUP" || port == u"LSARPC_ENDPOINT" || port == u"LSASSPIRPC" || port == u"SAMSS LPC";
+    // Who asks lsass about the user has to find the user logged on. Who has it protect data does, too: it crashes at that until it
+    // knows its own accounts.
+    bool accounts = port == u"LSAPOLICYLOOKUP" || port == u"LSARPC_ENDPOINT" || port == u"LSASSPIRPC" || port == u"SAMSS LPC" ||
+                    port == u"PROTECTED_STORAGE";
+    bool there;
     {
         std::lock_guard lk(wait_mutex());
         Guard g;
-        if (Cell* cell = ke::find_name(name); cell && !com && !accounts) return true;
+        there = ke::find_name(name) != nullptr;
     }
+    if (there && !com && !accounts) return true;
+    // The loader of the visual style starts no services, but has data protected if it finds lsass.
+    if (there && accounts && win32k::theme_loader()) wait_for_logon();
     // Many programs write an event as they start. Nobody who only writes waits for a log nobody reads.
     if (port == u"EVENTLOG" && !g_reads_events) return false;
     if (!win32k::want_services()) return false;
     if (accounts) wait_for_logon();
     if (port == u"EVENTLOG") win32k::want_event_log();  // not one of those that start by themselves
-    // The services are other processes, which wake nobody here when they create a name.
-    for (int i = 0, late = 0; i < 1000; ++i) {
+    // The services are other processes, which wake nobody here when they create a name. Who was not there after 15 seconds has most likely
+    // ended, and RPC asks four times: only the first one waits that long, or the desktop would come a minute later (#461).
+    static std::mutex missed_mu;
+    static std::set<std::u16string> missed;
+    int turns = 1000;
+    {
+        std::lock_guard lk(missed_mu);
+        if (missed.count(port)) turns = 30;
+    }
+    for (int i = 0, late = 0; i < turns; ++i) {
         {
             std::lock_guard lk(wait_mutex());
             Guard g;
@@ -910,6 +932,10 @@ bool wait_for_service(const std::u16string& name) {
             }
         }
         ::usleep(15000);
+    }
+    {
+        std::lock_guard lk(missed_mu);
+        missed.insert(port);
     }
     PN_INFO("[port] Windows' services did not come up for %s", narrow(name).c_str());
     return false;
@@ -926,7 +952,7 @@ NTSTATUS connect(Call& c, u64 out, const std::u16string& name, u64 port_attrs, u
         put_word(out, handles().insert(connect_monitor(upper == u"\\POWERPORT"), 0x1F0001));
         return st::SUCCESS;
     }
-    if (upper == u"\\SESSIONS\\1\\WINDOWS\\DWMAPIPORT") {  // dwmapi.dll came with NtConnectPort before 26H2
+    if (upper == (process().session ? u"\\SESSIONS\\1\\WINDOWS\\DWMAPIPORT" : u"\\WINDOWS\\DWMAPIPORT")) {
         auto port = std::make_shared<PortObject>(nullptr);
         port->dwm = true;
         put_word(out, handles().insert(port, 0x1F0001));
@@ -1033,6 +1059,29 @@ void alpc_event_log() {
     wait_for_service(u"\\RPC Control\\eventlog");
 }
 
+// On Windows it always runs. Here it starts with the first program that has its client's DLL, which finds it through RPC's endpoint mapper
+// and would only hear that there is none.
+void alpc_task_scheduler() {
+    if (upcase(process().image_path).ends_with(u"\\SVCHOST.EXE")) return;  // it may be the one that is to start
+    if (!win32k::want_services()) return;
+    for (int i = 0; i < 1000 && !win32k::want_scheduler(); ++i) ::usleep(15000);
+}
+
+// The User Manager knows of nobody until winlogon tells it who has logged on, and who asks it for the user hears that there is no such
+// logon session. It starts with the first program that has its client's DLL: then "pntshell.exe present" makes winlogon's call, and who
+// comes to ask waits for that.
+void alpc_user_manager(bool starts) {
+    const std::u16string who = upcase(process().image_path);
+    if (starts) {
+        if (who.ends_with(u"\\SVCHOST.EXE")) win32k::user_manager_starts();
+        return;
+    }
+    if (who.ends_with(u"\\PNTSHELL.EXE")) return;  // it may be the one that tells
+    if (win32k::want_services())  // not a service, which may be the one that is to start
+        for (int i = 0; i < 1000 && !win32k::want_user_manager(); ++i) ::usleep(15000);
+    for (int i = 0; i < 500 && !win32k::user_manager_ready(); ++i) ::usleep(10000);
+}
+
 bool PortObject::signaled(Thread*) const {
     Guard g;
     return port && (!port->queue.empty() || port->disconnected);
@@ -1050,6 +1099,8 @@ void alpc_port_gone(Port* p) {
             if (m->waited[0]) {
                 m->failed = true;
                 wake(m->client);
+            } else if (m->type == LPC_REQUEST) {
+                give_back(m);
             } else {
                 destroy(m);
             }
@@ -1112,6 +1163,7 @@ NTSYS(NtAlpcCreatePort) {
     if (!path.empty() && ke::find_name(path)) return st::OBJECT_NAME_COLLISION;
     Port* p = shm_new<Port>();
     p->pid = process().pid;
+    p->server_session = process().session;
     if (u64 a = c.arg(2)) {
         p->flags = *gp<u32>(a);
         p->max_message = *gp<u64>(a + 0x10);
@@ -1196,13 +1248,34 @@ NTSYS(NtAlpcAcceptConnectPort) {
     return st::SUCCESS;
 }
 
+// What one of the kernel's own ports still has to say after NtAlpcDisconnectPort.
+bool read_closing(Call& c, PortObject& po) {
+    const u64 recv = c.arg(4);
+    {
+        std::lock_guard lk(wait_mutex());
+        if (!recv || !po.closing) return false;
+        po.closing = false;
+    }
+    Incoming in;
+    in.pid = process().pid;
+    in.tid = c.th->tid;
+    in.data.assign(pm::Size, 0);
+    in.data[pm::TotalLength] = pm::Size;
+    in.data[pm::Type] = LPC_PORT_CLOSED;
+    give(nullptr, in, recv, c.arg(6), short_message(c.arg32(1)));
+    return true;
+}
+
 // NtAlpcSendWaitReceivePort(PortHandle, Flags, SendMessage, SendMessageAttributes, ReceiveMessage,
 //                           BufferLength, ReceiveMessageAttributes, Timeout)
 NTSYS(NtAlpcSendWaitReceivePort) {
     NTSTATUS s;
     auto po = port_of(c.arg(0), s);
     if (!po) return s;
-    if (!po->port) return po->pdc ? pdc_send(c) : po->sessions ? sessions_send(c) : po->dwm ? dwm_send(c) : po->monitor ? monitor_send(c) : csr_send(c);
+    if (!po->port) {
+        if (!c.arg(2) && read_closing(c, *po)) return st::SUCCESS;
+        return po->pdc ? pdc_send(c) : po->sessions ? sessions_send(c) : po->dwm ? dwm_send(c) : po->monitor ? monitor_send(c) : csr_send(c);
+    }
     Port* p = po->port;
     u32 flags = c.arg32(1);
     u64 recv = c.arg(4), len_ptr = c.arg(5);
@@ -1248,9 +1321,11 @@ NTSYS(NtAlpcSendWaitReceivePort) {
             m->waited[side] = false;
         } else {
             p->queue.pop_front();
-            // A server's threads work on messages at the same time. By this number the one that learns that the client is
-            // gone knows how many others it has to wait for, before it frees what it has of the client.
-            if (m->to_server) in.sequence = ++m->client->taken;
+            // The threads of a program work on messages at the same time. By this number the one that learns that the other side is
+            // gone knows how many others it has to wait for, before it frees what it has of the connection. A client counts the
+            // answers that threads waited for, too, as NtAlpcQueryInformation does. A server does not count the request to
+            // connect: with it, the wait never ends.
+            if (m->type != LPC_CONNECTION_REQUEST) in.sequence = ++m->client->taken[m->to_server] + (m->to_server ? 0 : p->answers);
         }
         trace("receives from", p, m->id, m->type, m->data.size());
         take(m, in);
@@ -1273,8 +1348,17 @@ NTSYS(NtAlpcDisconnectPort) {
     NTSTATUS s;
     auto po = port_of(c.arg(0), s);
     if (!po) return s;
-    if (!po->port) return st::SUCCESS;
     std::lock_guard lk(wait_mutex());
+    if (!po->port) {
+        // The only message that ever arrives at one of the kernel's own. umpdc waits for it, when a program no longer wants to
+        // know that the system sleeps.
+        if (po->announced) return st::SUCCESS;
+        po->announced = 1;
+        po->closing = true;
+        if (po->completion) iocp_post(po->completion.get(), po->key, 0, 0, 0);
+        wake_self();
+        return st::SUCCESS;
+    }
     Guard g;
     disconnect(po->port);
     wake_self();
@@ -1344,24 +1428,33 @@ NTSYS(NtAlpcQueryInformation) {
     std::shared_ptr<PortObject> po;
     if (c.arg(0)) {
         po = port_of(c.arg(0), s);
-        if (!po || !po->port) return s;
+        if (!po) return s;
     }
     switch (cls) {
-        case 0:  // AlpcBasicInformation {Flags, SequenceNo, PortContext}
+        case 0: {  // AlpcBasicInformation {Flags, SequenceNo, PortContext}
             if (len < 0x10 || !po) return st::INFO_LENGTH_MISMATCH;
-            *gp<u32>(info) = po->port->flags;
-            // How many messages came, the answers to synchronous requests too. rpcrt4 frees what it has for a
-            // port once it has seen as many.
-            *gp<u32>(info + 4) = po->port->arrivals + po->port->answers;
-            *gp<u64>(info + 8) = po->port->context;
+            const Port* p = po->port;
+            *gp<u32>(info) = p ? p->flags : 0;
+            // How many messages came, the answers to synchronous requests too. rpcrt4 and umpdc free what they have for a
+            // port once they have seen as many.
+            *gp<u32>(info + 4) = p ? p->arrivals + p->answers : po->announced;
+            *gp<u64>(info + 8) = p ? p->context : 0;
             if (ret) *ret = 0x10;
             return st::SUCCESS;
+        }
         case 12: {  // AlpcServerSessionInformation {SessionId, ProcessId}
             if (len < 8 || !po) return st::INFO_LENGTH_MISMATCH;
-            Guard g;
-            Port* conn = po->port->connection ? po->port->connection : po->port;
-            *gp<u32>(info) = 1;
-            *gp<u32>(info + 4) = static_cast<u32>(conn->pid);
+            if (po->port) {
+                Guard g;
+                Port* conn = po->port->connection ? po->port->connection : po->port;
+                *gp<u32>(info) = conn->server_session;
+                *gp<u32>(info + 4) = static_cast<u32>(conn->pid);
+            } else {
+                // The kernel answers for System, smss and the per-session CSR server.
+                if (po->dwm) return st::NOT_SUPPORTED;
+                *gp<u32>(info) = po->monitor || po->sessions ? 0 : process().session;
+                *gp<u32>(info + 4) = po->monitor ? 4 : po->sessions ? 0x20 : ke::csrss_pid(process().session);
+            }
             if (ret) *ret = 8;
             return st::SUCCESS;
         }
@@ -1430,7 +1523,7 @@ static NTSTATUS impersonate(Call& c) {
     auto t = make_token(token);
     t->impersonation = true;
     t->level = 2;
-    c.th->token = t;
+    impersonate_as(*c.th, t);
     return st::SUCCESS;
 }
 

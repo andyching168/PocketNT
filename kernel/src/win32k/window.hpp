@@ -59,10 +59,16 @@ constexpr u32 WS_POPUP = 0x80000000, WS_CHILD = 0x40000000, WS_MINIMIZE = 0x2000
               WS_MINIMIZEBOX = 0x00020000, WS_MAXIMIZEBOX = 0x00010000;
 constexpr u32 WS_EX_DLGMODALFRAME = 0x1, WS_EX_TRANSPARENT = 0x20, WS_EX_TOPMOST = 0x8, WS_EX_TOOLWINDOW = 0x80,
               WS_EX_WINDOWEDGE = 0x100, WS_EX_CLIENTEDGE = 0x200, WS_EX_STATICEDGE = 0x20000,
-              WS_EX_NOPARENTNOTIFY = 0x4;
+              WS_EX_NOPARENTNOTIFY = 0x4, WS_EX_COMPOSITED = 0x02000000;
+
+struct Window;
+void painted(Window* w);  // it or a part of it may be whole again after it has scrolled (paint.cpp)
 
 // All rectangles are in screen coordinates. A top-level window has a surface of its size
 // that it and its children draw on; the session host puts the surfaces on the screen.
+// What a new surface is filled with: white to the eye, and no colour that programs use.
+constexpr u32 kUndrawn = 0x00FFFEFF;
+
 struct Window {
     u64 hwnd = 0, pwnd = 0;
     WndClass* cls = nullptr;
@@ -71,12 +77,18 @@ struct Window {
     u64 text_buf = 0;  // the window text in the desktop heap, for user32
     Rect update;               // what is to be painted (screen coordinates); see set_update
     bool erase = false, ncpaint = false;
+    bool cleared = false;  // its ground was cleared ahead of its WM_PAINT; see erase_now
+    bool internal_paint = false;  // a program wants WM_PAINT though nothing is to be painted (RDW_INTERNALPAINT)
     bool destroying = false, dead = false;
     bool telling = false;  // WM_DESTROY is with its procedure, which may destroy the window itself
     bool tell_size = false;  // WM_SIZE and WM_MOVE are due when it is first shown
     bool thin = false;         // of a program older than Windows Vista: fixed frames have no padding
+    u32 previous_dpi = 0;  // before the first scale change still waiting for this thread
     bool server_proc = false;  // messages are handled by the kernel (menus)
+    bool frame_ours = true;    // WM_NCPAINT came to us; otherwise uxtheme draws the frame, but for the scroll bars
     bool nc_active = false;    // the caption shows the window as active
+    bool dark = false;         // the program wants a dark caption
+    bool dark_bars = false;    // scroll bars, see match_scroll_bars
     u8 pressed = 0;            // the caption button that is held down, as a hit test code
     // DwmExtendFrameIntoClientArea: how far the frame shows through the client area where the program
     // left it transparent. Negative: everywhere.
@@ -84,12 +96,14 @@ struct Window {
     Rect glass_margins;
     u64 menu = 0;              // HMENU of a top-level window
     u64 sysmenu = 0;           // its copy of the system menu, once asked for
+    bool has_sysmenu = false;  // it was made with WS_SYSMENU: the menu stays when the style goes, and says whether it can be closed
     smap<u16, u64> props;
     u64 owndc = 0;             // the DC of a CS_OWNDC window
     u64 icon = 0, icon_small = 0;  // WM_SETICON
     // Placement: where a minimized or maximized window goes back to.
     Rect normal;
     bool have_normal = false, was_maximized = false;
+    bool maximized_bare = false;  // when it had no caption: it covers the taskbar
     // The size of the view that shows this window alone (view.cpp), 0 without one.
     i32 view_w = 0, view_h = 0;
     bool viewed = false, was_free = false;  // it was put there; it was not maximized before
@@ -97,6 +111,7 @@ struct Window {
     // The surface.
     u32* surf = nullptr;
     i32 surf_w = 0, surf_h = 0;
+    u64 blank_until = 0;       // milliseconds; until then it waits for the program's first picture (host.cpp), 1: that has come
     // What DirectComposition puts over the client area, colours multiplied by alpha (dcomp.cpp).
     u32* over = nullptr;
     i32 over_w = 0, over_h = 0;
@@ -107,6 +122,10 @@ struct Window {
     u8 alpha = 255;
     u32 colorkey = 0;
     bool own_picture = false;  // UpdateLayeredWindow gave all of it: what is painted into the window is not shown
+    // Scrolling (paint.cpp): until when, in now_ms(), it is to have painted what came free; 0: it has.
+    u64 paint_by = 0;
+    bool paints_late = false;  // it had not, the last time
+    bool painting = false;     // between BeginPaint and EndPaint
 
     template <typename T>
     T& f(u64 off) const { return *gp<T>(pwnd + off); }
@@ -119,7 +138,9 @@ struct Window {
     // user32 answers GetUpdateRect itself when the window has no update region.
     void set_update(const Rect& r) {
         update = r;
+        cleared = cleared && !r.empty();
         f<u64>(wnd::hrgnUpdate) = r.empty() ? 0 : 1 /*HRGN_FULL*/;
+        if (paint_by && r.empty()) painted(this);
     }
     Window* parent() const;
     Window* owner() const;
@@ -130,6 +151,29 @@ struct Window {
     Window* top();             // the top-level window this one is in
     std::u16string title() const { return str(text); }
 };
+// WS_EX_LAYOUTRTL: x counts from the right edge of its client area, for what it draws and where its children are.
+inline bool mirrored(const Window* w) { return (w->exstyle() & 0x400000) != 0; }
+inline Rect to_client(const Window* w, const Rect& r) {
+    const Rect& c = w->client();
+    if (mirrored(w)) return Rect{c.right - r.right, r.top - c.top, c.right - r.left, r.bottom - c.top};
+    return Rect{r.left - c.left, r.top - c.top, r.right - c.left, r.bottom - c.top};
+}
+inline Rect from_client(const Window* w, const Rect& r) {
+    const Rect& c = w->client();
+    if (mirrored(w)) return Rect{c.right - r.right, r.top + c.top, c.right - r.left, r.bottom + c.top};
+    return Rect{r.left + c.left, r.top + c.top, r.right + c.left, r.bottom + c.top};
+}
+// A point's x, as user32's ClientToScreen and ScreenToClient have it.
+inline i32 screen_x(const Window* w, i32 x) { return mirrored(w) ? w->client().right - x : w->client().left + x; }
+inline i32 client_x(const Window* w, i32 x) { return mirrored(w) ? w->client().right - x : x - w->client().left; }
+// Something as wide as the window, such as its frame, is laid out from the left and then turned with this.
+inline Rect in_frame(const Window* w, const Rect& r) {
+    const i32 axis = w->rect().left + w->rect().right;
+    return mirrored(w) ? Rect{axis - r.right, r.top, axis - r.left, r.bottom} : r;
+}
+Rect to_parent(Window* w, const Rect& r);  // screen coordinates to those of its parent's client area, where it is placed
+Rect from_parent(Window* w, const Rect& r);
+extern u32 g_default_layout;  // of windows without a parent: LAYOUT_RTL 1
 // Something changed that decides where windows can draw: device contexts look again.
 u64& layout_generation();
 
@@ -140,9 +184,12 @@ Window* message_root();  // the parent of message-only windows
 // Whether the window and all its ancestors are visible.
 bool really_visible(Window* w);
 void destroy_window(Call& c, Window* w);
-// Moves or sizes a window: SetWindowPos with SWP_* flags. Returns false if it failed.
+// Moves or sizes a window: SetWindowPos with SWP_* flags. Returns false if it failed. With SWP_ASYNCWINDOWPOS a window of another
+// thread is left to that one. Windows does it itself where the input of the two is attached, which nobody notes here (AttachThreadInput).
+constexpr u32 SWP_ASYNCWINDOWPOS = 0x4000;
 bool set_window_pos(Call& c, Window* w, u64 after, i32 x, i32 y, i32 cx, i32 cy, u32 flags);
 bool show_window(Call& c, Window* w, u32 cmd);
+void show_window_async(Call& c, Window* w, u32 cmd);  // a window of another thread is left to that one
 // A window of the menu class at r (screen coordinates), shown, which the kernel draws.
 Window* popup_window(Call& c, Window* owner);  // a menu's, hidden
 void show_popup(Window* w, const Rect& r);
@@ -177,6 +224,7 @@ struct Msg {
     u32 time = 0;
     i32 x = 0, y = 0;
     bool raw = false;  // a mouse event whose window part (hit test) is still to be asked
+    bool still = false;  // the mouse has not moved, the windows have (look_under_mouse)
 };
 
 struct Timer {
@@ -189,14 +237,24 @@ struct Timer {
 // A message sent to a window of another thread, or something that thread is to do.
 struct Sent {
     // Callback asks for a Reply, which calls the sender's function with the result.
-    enum Kind : u8 { Send, Notify, Callback, Reply, Activate, Deactivate, Fit } kind = Send;
+    enum Kind : u8 { Send, Notify, Callback, Reply, Activate, Deactivate, Fit, Show, Place } kind = Send;
     u64 hwnd = 0;
     u32 msg = 0;
     u64 wp = 0, lp = 0, result = 0;
     u64 callback = 0, data = 0;
+    Rect at;  // Place: where to; msg has the flags, wp the window before it. Show has its command in msg
     u64 text = 0;  // what lp points to, where nobody waits: it goes with the message
     u32 from = 0;  // sender's thread
     bool done = false, orphan = false, replied = false;
+};
+
+struct LlKey {
+    u32 msg = 0, vk = 0, scan = 0, flags = 0, time = 0;
+    u64 extra = 0;
+    u64 target = 0, legacy_vk = 0, legacy_lp = 0;
+    bool quiet = false;
+    u8 key = 0, mods = 0;  // as they were when the key went down or up, for hot keys
+    bool win_tap = false;  // the Windows key, and no other meanwhile
 };
 
 struct Queue {
@@ -206,9 +264,13 @@ struct Queue {
     sdeque<Msg> posted;
     sdeque<Msg> input;
     sdeque<Sent*> sent;
+    sdeque<LlKey> ll_keys;  // low-level keyboard hook events (WH_KEYBOARD_LL) for this thread
     svector<Sent*> handling;  // taken off sent, being answered
     svector<Timer> timers;
+    svector<u64> idle;  // windows that want to hear when nothing else is left here
     bool quit = false;
+    char16_t accent = 0;  // a dead key that waits for its letter
+    char16_t packet = 0;  // what the last VK_PACKET stands for
     i32 exit_code = 0;
     u32 wake = 0;  // QS_* bits not yet looked at
     u64 timers_seen = 0;  // when the program last looked; timers that ran out before are not news
@@ -236,11 +298,14 @@ u64 send_message(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u32 timeout_ms = 0
                  bool unless_hung = false);
 bool hung(const Queue& q);
 void send_notify(Window* w, u32 msg, u64 wp, u64 lp);  // does not wait
+// Leaves it to the window's thread to show or place it, once that looks at its messages: who asks does not wait for a program that hangs.
+// False, and nothing done, for a window of the caller's own thread.
+bool leave_to_thread(Call& c, Window* w, Sent::Kind kind, u32 what, u64 after = 0, const Rect& at = {});
 void send_callback(Call& c, Window* w, u32 msg, u64 wp, u64 lp, u64 callback, u64 data);  // SendMessageCallback
 void post_message(Window* w, u32 msg, u64 wp, u64 lp);
 void post_thread_message(u32 tid, u32 msg, u64 wp, u64 lp);
-// Answers the messages other threads sent to this one.
-void receive_sent(Call& c, Queue& q);
+// Answers the messages other threads sent to this one; true if there was one of a program's.
+bool receive_sent(Call& c, Queue& q);
 // Takes the next message (as PeekMessage does); with wait, only returns with one.
 bool next_message(Call& c, Queue& q, u64 hwnd, u32 lo, u32 hi, bool remove, Msg& m);
 // Timers that ran out before `after` do not end the wait.
@@ -269,14 +334,20 @@ void find_narrow_procedures();  // those of a 32-bit program, once
 // ---- painting (paint.cpp) -----------------------------------------------------------------
 
 void repaint_children(Window* w, const Rect& area);  // before w is drawn
+void erase_siblings(Window* w, const Rect& area);
 void invalidate(Window* w, const Rect* r, bool erase, bool children);
 // A window of the thread that needs painting, or null.
-Window* window_to_paint(u32 tid);
+Window* window_to_paint(Call& c, u32 tid);
+void paint_frame(Call& c, Window* w);  // by who draws it
 // Draws the non-client area: frame, caption, menu bar, scroll bars.
 void draw_frame(Window* w);
 Rect& work_area();  // of the screen: what the taskbar leaves
+// What the picture of a maximized window has beside it (0: at the left, 1: at the right), where the work area stays clear of
+// the screen's round corners: the desktop is not to be seen there. Empty for other windows.
+Rect beside_maximized(Window* w, int side);
 Rect button_rect(Window* w, u32 hit);           // a caption button by its hit test code; empty if there is none
 void track_button(Call& c, Window* w, u32 hit);     // follows a press on one until the mouse comes up
+bool fit_screen(Window* w, Rect& r);  // whether r, for a window that can be sized, had to be made to fit
 void redraw_title(Window* w);
 void draw_glass(Painter& p, Window* w);         // the frame as extended into the client area
 std::vector<Rect> glass_region(Window* w);      // where that is, in screen coordinates
@@ -285,6 +356,7 @@ void update_now(Call& c, Window* w);
 void erase_now(Call& c, Window* w);
 // A part of the screen (screen coordinates) looks different: the host composes it again.
 void damage(const Rect& r);
+Rect shadow_bounds(Rect r);
 void damage(Window* w);  // the whole top-level window
 // Where a window can draw: its rectangle or client area, less what covers it.
 std::vector<Rect> visible_region(Window* w, bool whole, bool clip_children, bool clip_siblings = true);
@@ -300,7 +372,7 @@ std::shared_ptr<Dc> dc_get(u64 hdc);
 // ---- icons and cursors (cursor.cpp) --------------------------------------------------------
 
 // Draws an icon at a surface position. False if the handle has no picture.
-bool draw_icon(Dc& d, u64 hicon, i32 x, i32 y, i32 cx, i32 cy, u32 flags = 3);
+bool draw_icon(Dc& d, u64 hicon, i32 x, i32 y, i32 cx, i32 cy, u32 flags = 3, bool flip = false);
 u32 cursor_shape(u64 hcursor);  // an IDC_* number, 0 for none, 1 for a program's own
 i32 icon_pixels(u64 hicon, std::vector<u32>& bgra);  // its width and height, 0 if it has none
 
@@ -327,13 +399,19 @@ u64 hit_test(Window* w, i32 x, i32 y);
 
 // ---- scroll bars (scroll.cpp) -------------------------------------------------------------
 
+bool bar_on_left(const Window* w);  // the vertical one
+
 struct ScrollState {
     i32 min = 0, max = 0, page = 0, pos = 0, track = 0;
     bool tracking = false;
     bool disabled = false;
+    bool stale = false;  // changed, and not drawn yet
 };
 ScrollState& scroll_state(u64 hwnd, u32 bar);  // SB_HORZ 0, SB_VERT 1, SB_CTL 2
+void scroll_share(Window* w, bool changed);
 void scroll_forget(u64 hwnd);
+void draw_scroll_bars(Window* w);
+void match_scroll_bars(Window* w);  // light or dark, once it is painted
 void draw_scroll_bar(Painter& p, Window* w, u32 bar, const Rect& r);
 Rect scroll_bar_rect(Window* w, u32 bar);
 // The mouse went down on a scroll bar: follows it until it is let go.
@@ -341,7 +419,7 @@ void track_scroll_bar(Call& c, Window* w, u32 bar, i32 x, i32 y);
 
 // ---- moving and sizing (sizing.cpp) -------------------------------------------------------
 
-void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard, u64 from);
+void move_size_loop(Call& c, Window* w, u32 hit, bool keyboard);
 struct MinMaxInfo {
     i32 reserved[2], max_size[2], max_pos[2], min_track[2], max_track[2];
 };
@@ -352,6 +430,7 @@ MinMaxInfo min_max_info(Call& c, Window* w);
 // Follows the menu bar of w from a click at a screen point, or from the keyboard (key 0 or a
 // letter).
 void track_menu_bar(Call& c, Window* w, bool mouse, i32 x, i32 y, u32 key);
+void cancel_menu(Call& c, Window* owner);  // ends the menu that this window has open
 u64 track_popup(Call& c, u64 hmenu, u32 flags, i32 x, i32 y, Window* owner, const Rect* exclude);
 u64 system_menu(Call& c, Window* w);
 
@@ -359,6 +438,7 @@ u64 system_menu(Call& c, Window* w);
 
 struct Input {
     u8 keys[256] = {};  // bit 7: down; bit 0: toggled
+    char16_t types[256] = {};  // what the key types on the keyboard it is from, 0: what the layout says
     i32 x = 0, y = 0;
     u32 buttons = 0;
     u32 foreground = 0;  // thread
@@ -368,8 +448,8 @@ struct Input {
     u32 click_msg = 0, click_time = 0;
     i32 click_x = 0, click_y = 0;
     u64 cursor = 0;
-    u64 last_input = 0;  // ms
     u64 over = 0;        // the window the pointer was last on
+    u64 under = 0, layout = 0;  // the topmost one there, and layout_generation, when look_under_mouse last looked
     bool alt_alone = false;  // Alt went down and nothing else since
     bool win_alone = false;  // the same for the Windows key
     u8 eaten = 0;            // a hot key that is still down
@@ -402,9 +482,13 @@ u64 mouse_keys();  // MK_* of the buttons and modifiers
 bool raw_move(i32 dx, i32 dy);
 bool raw_button(u32 flags, u32 data);  // RI_MOUSE_*
 bool raw_key(u8 vk, u32 scan, bool down);
+void raw_pad(int i, u32 seq);  // a game controller has another state (nt/pad.cpp)
+void raw_pad_came(int i, bool there);
 void raw_gone(u32 tid);
 // One line of input from outside (host.cpp): see the format there.
 void input_line(const std::string& line);
+void check_leave(i32 x, i32 y, Window* now);  // the pointer is on `now`: tells the window it was on, if that asked
+void look_under_mouse();
 
 // ---- window events (events.cpp) -----------------------------------------------------------
 
@@ -446,6 +530,11 @@ u64 call_hooks(Call& c, i32 type, u32 code, u64 wp, u64 lp);
 void call_message_hooks(Call& c, i32 type, Window* w, u32 msg, u64 wp, u64 lp, u64 result = 0);
 u64 next_message_hook(Call& c, i32 type, Window* w, u32 msg, u64 wp, u64 lp);
 bool call_message_filter(Call& c, u32 code, u64 msg);  // msg: a MSG as programs know it
+bool has_ll_key_hook();
+u32 ll_key_hook_owner();
+u64 call_ll_key_hooks(Call& c, const LlKey& k);
+void deliver_ll_keys(Call& c, Queue& q);
+void deliver_legacy_key(const LlKey& k);
 void window_hooks_gone(u32 tid);
 void write_msg(u64 p, const Msg& m);
 
@@ -460,8 +549,13 @@ struct DisplayRequest {
 
 struct Display {
     i32 w = 0, h = 0;  // the screen
-    u32 dpi = 96;      // of the whole session: every program is told that it draws at it
+    std::atomic<u32> dpi{96};  // shared by the desktop and all its views
+    u32 mode_pid = 0;  // the program that wanted a screen of another size, which w and h are then
+    u32 mode_bits = 32;         // what it hears of the colors: they stay as they are
+    i32 own_w = 0, own_h = 0;   // the size without it
     Rect dirty;
+    u64 not_before = 0;  // in now_ms(): a window has a new size or has scrolled, and is about to paint itself for it
+    u64 scroll_by = 0;   // the same for all that scrolled since the last picture: that comes then at the latest
     ShmEvent ev;
     u64 background = 0, background_size = 0;  // the desktop's own pixels
     u32 views = 0;   // how many windows are in views of their own
@@ -469,6 +563,9 @@ struct Display {
     std::atomic<u32> reading{0};  // a program looks at the screen's pixels
     std::atomic<u32> event_log{0};  // the event log service: 1 when a program wants it, 2 when it was started
     std::atomic<u32> workstation{0};  // the same for the one that knows the names of the computer and its workgroup
+    std::atomic<u32> scheduler{0};    // the same for the Task Scheduler; 3 when that is done
+    std::atomic<u32> sign_in{0};      // the same for the User Manager
+    std::atomic<u32> user_manager{0};  // 1 when that service starts, 2 while it is told who is logged on, then 0
     std::atomic<u32> services{0};  // Windows' services: 1 when a program wants them, 2 lsass runs, 3 all started
     std::atomic<u32> accounts{0};  // nt/accounts.cpp: kAccounts...
     std::atomic<u32> theme{0};     // the visual style: 1 wanted, 2 being loaded, 3 done
@@ -524,7 +621,17 @@ i32 screen_w();
 i32 screen_h();
 u32 system_dpi();
 i32 dp(i32 v);  // a length at 96 DPI, at the DPI of the session
-void resize_screen(i32 w, i32 h);
+void resize_screen(i32 w, i32 h, u32 dpi = 0);
+void update_window_dpi();
+void notify_window_dpi(Call& c, Window* w, u32 before);
+struct ScreenMode {
+    i32 w, h;
+    u32 bits;
+};
+std::vector<ScreenMode> screen_modes();       // those a program can choose from, the screen's own last
+bool set_screen_mode(const ScreenMode* mode);  // for this process, until it ends; null: the screen's own
+void mode_gone(u32 pid);
+void own_screen(i32 w, i32 h, u32 dpi = 0);  // the screen's own size is this now
 void fill_screen_metrics(u64 psi);  // sysparams.cpp
 void screen_in_monitor();           // shared.cpp
 bool main_window(Window* w);        // one a taskbar would list
@@ -542,5 +649,6 @@ void fit_window(Call& c, Window* w);
 std::vector<u32> gui_processes();
 
 u32 process_dpi_context();  // misc.cpp
+void user32_loaded();
 
 }  // namespace pn::win32k

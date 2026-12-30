@@ -15,6 +15,7 @@
     <color name="warning">#9A4B00</color>
     <color name="bar">#FFFFFF</color>
     <color name="bar_line">#707070</color>
+    <color name="bar_rule">#22000000</color>
     <color name="grip">#FFFFFF</color>
     <color name="grip_line">#707070</color>
     <color name="log_ink">#1B1B1B</color>
@@ -25,4 +26,7 @@
     <color name="dock_key">#FFFFFF</color>
     <color name="dock_wheel">#EEEEEE</color>
     <color name="dock_ridge">#99000000</color>
+    <color name="star_card">#FFF4CC</color>
+    <color name="star">#FFC73A</color>
+    <color name="star_ink">#3A2A00</color>
 </resources>

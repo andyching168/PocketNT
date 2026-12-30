@@ -25,7 +25,9 @@ FontFile::~FontFile() {
 }
 
 std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_index) {
-    int fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
+    // One in memory by its descriptor: Android lets no app open such a file once more.
+    int fd = host_path.starts_with(kFontInMemory) ? fcntl(std::atoi(host_path.c_str() + kFontInMemory.size()), F_DUPFD_CLOEXEC, 0)
+                                                  : ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return nullptr;
     struct stat stt{};
     fstat(fd, &stt);
@@ -36,6 +38,7 @@ std::shared_ptr<FontFile> FontFile::open(const std::string& host_path, u32 face_
     f->base_ = static_cast<const u8*>(p);
     f->size_ = stt.st_size;
     f->path = host_path;
+    f->written = nt_time(stt.st_mtim);
     f->index = face_index;
     u32 dir = 0;
     if (f->u32_(0) == 0x74746366) {  // 'ttcf'
@@ -136,7 +139,8 @@ void FontFile::read_names(u32 name) {
 }
 
 bool FontFile::table(u32 tag, u32& offset, u32& length) const {
-    if (!tag) {
+    // The whole file: with 0, or with 'ttcf' if it is a collection (GetFontData's documentation), which DirectWrite asks for first.
+    if (!tag || (tag == 0x74746366 && u32_(0) == tag)) {
         offset = 0;
         length = static_cast<u32>(size_);
         return true;
@@ -380,7 +384,7 @@ void rasterize(const std::vector<Edge>& edges, i32 w, i32 h, std::vector<u8>& ou
     for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<u8>(std::min(1.0f, acc[i]) * 255.0f + 0.5f);
 }
 
-Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic) {
+Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic, const float* turn) {
     Glyph gl;
     gl.advance = static_cast<i32>(std::lround(f.advance_units(g) * scale)) + (bold ? 1 : 0);
     std::vector<std::vector<FontFile::Point>> contours;
@@ -390,6 +394,7 @@ Glyph render(const FontFile& f, u16 g, float scale, bool bold, bool italic) {
     for (auto& ct : contours)
         for (auto& p : ct) {
             if (italic) p.x += p.y * 0.2f;
+            p = {p.x * turn[0] - p.y * turn[2], p.y * turn[3] - p.x * turn[1], p.on};
             minx = std::min(minx, p.x); maxx = std::max(maxx, p.x);
             miny = std::min(miny, p.y); maxy = std::max(maxy, p.y);
         }
@@ -491,6 +496,8 @@ std::shared_ptr<FontFile> load(const char* file, u32 index) {
     std::string name = file;
     for (auto& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     std::string key = name + "#" + std::to_string(index);
+    static std::mutex mu;
+    std::lock_guard lk(mu);
     auto it = g_files.find(key);
     if (it != g_files.end()) return it->second;
     std::shared_ptr<FontFile> f;
@@ -506,19 +513,71 @@ std::shared_ptr<FontFile> load(const char* file, u32 index) {
 
 }  // namespace
 
-u16 FontInstance::glyph_id(u32 cp) const {
+static std::mutex g_linked_mu;
+static std::vector<LinkedGlyph>& linked_glyphs() {
+    static auto& v = *new std::vector<LinkedGlyph>;
+    return v;
+}
+
+LinkedGlyph linked_glyph(u16 id) {
+    std::lock_guard lk(g_linked_mu);
+    auto& all = linked_glyphs();
+    const size_t i = id - kLinkedGlyph;
+    return id >= kLinkedGlyph && i < all.size() ? all[i] : LinkedGlyph{nullptr, 0};
+}
+
+// The fonts of the scripts that Segoe UI has no letters of.
+static const std::vector<std::shared_ptr<FontFile>>& script_fonts() {
+    static const auto& fonts = *new std::vector<std::shared_ptr<FontFile>>([] {
+        std::vector<std::shared_ptr<FontFile>> v;
+        for (const char* n : {"leelawui.ttf", "nirmala.ttc", "msyh.ttc", "malgun.ttf", "yugothm.ttc", "msjh.ttc", "seguisym.ttf",
+                              "ebrima.ttf", "gadugi.ttf", "mmrtext.ttf", "himalaya.ttf", "monbaiti.ttf", "msyi.ttf", "taile.ttf",
+                              "ntailu.ttf", "phagspa.ttf", "javatext.ttf", "mvboli.ttf"})
+            if (auto f = load(n, 0)) v.push_back(f);
+        return v;
+    }());
+    return fonts;
+}
+
+u16 FontInstance::glyph_id(u32 cp, bool any) const {
     u16 g = file->glyph_index(cp);
-    if (g || !fallback || cp <= 0x7F || file->num_glyphs > kLinkedGlyph) return g;
-    u16 fg = fallback->glyph_index(cp);
-    return fg && fg < kLinkedGlyph ? static_cast<u16>(kLinkedGlyph + fg) : 0;
+    // No letters: controls, private use, and halves of surrogate pairs.
+    if (g || cp < 0xA0 || (cp >= 0xD800 && cp < 0xF900) || file->num_glyphs > kLinkedGlyph) return g;
+    static auto& known = *new std::map<std::pair<const FontFile*, u32>, u16>;  // {the first font asked, character} -> number
+    const std::pair<const FontFile*, u32> key{fallback.get(), any ? cp : cp | 0x80000000};
+    {
+        std::lock_guard lk(g_linked_mu);
+        if (auto it = known.find(key); it != known.end()) return it->second;
+    }
+    const FontFile* from = fallback.get();
+    if (from) g = from->glyph_index(cp);
+    if (!g && any)
+        for (auto& f : script_fonts())
+            if ((g = f->glyph_index(cp))) {
+                from = f.get();
+                break;
+            }
+    std::lock_guard lk(g_linked_mu);
+    u16 id = 0;
+    if (g) {
+        static auto& numbers = *new std::map<std::pair<const FontFile*, u16>, u16>;
+        auto& all = linked_glyphs();
+        if (auto it = numbers.find({from, g}); it != numbers.end()) id = it->second;
+        else if (all.size() < 0x7FFF) {  // 0xFFFF is no glyph
+            id = static_cast<u16>(kLinkedGlyph + all.size());
+            all.push_back({from, g});
+            numbers[{from, g}] = id;
+        }
+    }
+    return known[key] = id;
 }
 
 const Glyph& FontInstance::glyph_by_id(u16 id) {
     auto it = cache.find(id);
     if (it != cache.end()) return it->second;
-    bool linked = is_linked(id);
-    Glyph gl = linked ? render(*fallback, id - kLinkedGlyph, fb_scale, bold_synth, italic)
-                      : render(*file, id, scale, bold_synth, italic && !file->italic);
+    const LinkedGlyph other = is_linked(id) ? linked_glyph(id) : LinkedGlyph{nullptr, 0};
+    Glyph gl = other.file ? render(*other.file, other.glyph, static_cast<float>(em) / other.file->units_per_em, bold_synth, italic, turn)
+                      : render(*file, id, scale, bold_synth, italic && !file->italic, turn);
     return cache.emplace(id, std::move(gl)).first->second;
 }
 
@@ -655,15 +714,27 @@ std::shared_ptr<FontInstance> font_instance(const std::u16string& face, i32 heig
     const int page = g_config.acp == 932 ? 17 : g_config.acp == 949 ? 19 : g_config.acp == 950 ? 20 : 18;
     if (!(f->sig.csb[0] >> page & 1)) {
         in->fallback = load(installed_language().fallback, 0);
-        if (in->fallback) {
-            i32 fb_cell = in->fallback->win_ascent + in->fallback->win_descent;
-            (void)fb_cell;
-            in->fb_scale = em / in->fallback->units_per_em;
-        }
     }
     in->id = static_cast<u32>(g_instances.size()) + 1;
     g_instances[key] = in;
     return in;
+}
+
+std::shared_ptr<FontInstance> turned_font(const std::shared_ptr<FontInstance>& f, const float turn[4]) {
+    // Only the last few: what a program turns bit by bit comes with ever new angles.
+    static std::vector<std::shared_ptr<FontInstance>> recent;
+    std::lock_guard lk(g_mu);
+    for (size_t i = 0; i < recent.size(); ++i) {
+        if (recent[i]->id != f->id || std::memcmp(recent[i]->turn, turn, sizeof recent[i]->turn)) continue;
+        std::rotate(recent.begin(), recent.begin() + static_cast<long>(i), recent.begin() + static_cast<long>(i) + 1);
+        return recent[0];
+    }
+    auto t = std::make_shared<FontInstance>(*f);
+    t->cache.clear();
+    std::memcpy(t->turn, turn, sizeof t->turn);
+    if (recent.size() == 16) recent.pop_back();
+    recent.insert(recent.begin(), t);
+    return t;
 }
 
 }  // namespace pn::win32k

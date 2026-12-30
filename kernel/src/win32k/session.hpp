@@ -30,16 +30,18 @@ constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 18
 // After AddressSpace::init: records the mapping, so Windows code sees it as memory.
 void session_register();
 
-// Asks a window of CoreMessaging's to run what is waiting on its thread's completion port.
-void post_dispatch(u64 window);
+// A window of CoreMessaging's gets message 0x60 with 0 once nothing else is left in its thread's queue: it does what could wait.
+void tell_when_idle(u64 window);
+void tell_of_devices();  // all windows: there are more or fewer than before (WM_DEVICECHANGE)
 
 // ---- shared memory ------------------------------------------------------------------------
 
-// In the gap between the kernel (--image-base) and the shared images (kSharedLow in image.cpp). Not further up: with 39 bits
-// of addresses, browsers need the whole of it for blocks of 64 GB.
-constexpr u64 kSessionBase = 0xC0000000ull;
+// Below 4 GB, since 32-bit programs read it too. Some Android has something of its own there, so the first process looks for
+// a free place (session.cpp), and the others are told which. Not far up: with 39 bits of addresses, browsers need the whole
+// of it for blocks of 64 GB.
+extern u64 g_session_base;
 constexpr u64 kSessionSize = 768ull << 20;
-inline bool in_session(u64 p) { return p >= kSessionBase && p < kSessionBase + kSessionSize; }
+inline bool in_session(u64 p) { return p >= g_session_base && p < g_session_base + kSessionSize; }
 
 u64 shm_alloc(u64 size);  // zeroed, 16-byte aligned; whole pages for large blocks
 void shm_free(u64 p);     // ignores what shm_alloc did not return
@@ -124,8 +126,8 @@ struct ShmEvent {
 enum Slot {
     SLOT_SHARED, SLOT_USER_ATOMS, SLOT_GLOBAL_ATOMS, SLOT_CLASSES, SLOT_WINDOWS, SLOT_QUEUES, SLOT_MENUS,
     SLOT_CURSORS, SLOT_INPUT, SLOT_CARET, SLOT_ACCELS, SLOT_SCROLL, SLOT_CLIPBOARD, SLOT_DISPLAY, SLOT_HOOKS, SLOT_MSGMAPS,
-    SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
-    SLOT_WNF, SLOT_WINDOW_HOOKS,
+    SLOT_SOCKETS, SLOT_KE, SLOT_ALPC, SLOT_REGISTRY, SLOT_LOGONS, SLOT_SESSION_DIBS, SLOT_API_HOOK, SLOT_PROC_HANDLES,
+    SLOT_WNF, SLOT_WINDOW_HOOKS, SLOT_GPU_INFO, SLOT_PIPES, SLOT_PIPE_WRITES, SLOT_DEVICES, SLOT_PADS,
     SLOT_COUNT = 32,
 };
 u64& session_slot(int i);
@@ -149,6 +151,10 @@ u64 session_id();   // random, the same in all its processes
 bool want_services();
 void want_event_log();  // after want_services
 void want_workstation();
+bool want_scheduler();  // whether it runs by now
+void user_manager_starts();
+bool user_manager_ready();  // it does not start just now
+bool want_user_manager();   // whether it runs by now
 // Waits until the desktop's visual style is loaded, which the host has UXInit.dll do when a program
 // first looks for it. Without a theme in the image it does nothing.
 void want_theme();

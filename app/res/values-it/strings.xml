@@ -8,6 +8,7 @@
     <string name="later">Più tardi</string>
     <string name="next">Continua</string>
     <string name="back">Indietro</string>
+    <string name="more">Altro</string>
 
     <!-- The language of the app itself -->
     <string name="language_name">Italiano</string>
@@ -63,6 +64,10 @@
     <string name="work_install">Installa</string>
     <string name="work_amount">%1$s di %2$s</string>
     <string name="work_waiting">In attesa della connessione…</string>
+    <string name="net_none">Nessuna connessione a Internet. Il download riprenderà da solo quando tornerà.</string>
+    <string name="net_silent">Il server non risponde. PocketNT continua a provare.</string>
+    <string name="net_weak">La connessione è debole, quindi ci vorrà tempo. Se cade, ciò che è stato scaricato viene conservato.</string>
+    <string name="net_retry">Riprova</string>
     <string name="work_pause">Pausa</string>
     <string name="discard_title">Interrompere il download?</string>
     <string name="discard_about">Ciò che è già stato scaricato verrà eliminato. Con \"Pausa\" viene conservato.</string>
@@ -90,6 +95,7 @@
     <string name="error_no_chooser">Questo telefono non ha un\'app per scegliere i file.</string>
     <string name="error_no_browser">Non c\'è nessun browser. La pagina è %1$s</string>
     <string name="error_setup">L\'installazione si è interrotta: %1$s</string>
+    <string name="setup_killed">Android ha chiuso l\'installazione al passaggio “%1$s”, probabilmente per liberare memoria. Chiudi le altre app, collega il telefono al caricatore, tieni PocketNT in primo piano e riavvia l\'installazione. Quello che è stato scaricato resta.</string>
 
     <!-- The bar -->
     <string name="bar_handle">Mostra o nascondi il menu</string>
@@ -103,6 +109,13 @@
     <string name="awake_on">Lo schermo resta acceso finché PocketNT è aperto.</string>
     <string name="awake_off">Lo schermo si spegne come impostato in Android, ma non quando serve a un programma, come un lettore video.</string>
     <string name="bar_keyboard">Tastiera</string>
+    <string name="keyboard_button">Pulsante della tastiera sullo schermo</string>
+    <string name="keyboard_back">Indietro di Android apre la tastiera</string>
+    <string name="keyboard_back_on">Ora Indietro apre la tastiera. Per uscire da PocketNT usa Home di Android.</string>
+    <string name="screen_keys">Tasti sullo schermo</string>
+    <string name="screen_keys_place">Posiziona</string>
+    <string name="screen_keys_hide">Nascondi</string>
+    <string name="screen_keys_done">Trascina ogni tasto dove vuoi. Un tocco ne cambia la dimensione. Tocca qui quando hai finito.</string>
     <string name="bar_display">Schermo</string>
     <string name="display_auto">Automatica</string>
     <string name="display_presets">Valori predefiniti</string>
@@ -110,7 +123,10 @@
     <string name="display_scale_custom_value">Scala: %1$d%% (%2$d DPI)</string>
     <string name="display_smooth_zoom">Immagine uniforme con lo zoom</string>
     <string name="display_smooth_zoom_about">A dimensioni reali (1:1) l\'immagine è sempre nitida. Disattiva questa opzione per vedere pixel nitidi, senza sfocatura, anche quando ingrandisci.</string>
-    <string name="display_turn">Ruota il desktop con il telefono</string>
+    <string name="display_lies">Orientamento del desktop</string>
+    <string name="display_landscape">Orizzontale</string>
+    <string name="display_upright">Verticale</string>
+    <string name="display_turn">Come si tiene il telefono</string>
     <string name="display_clear">Lascia libere la fotocamera e la barra dei gesti</string>
     <string name="display_gpu">Direct3D 11 è disegnato dalla GPU del telefono: %1$s</string>
     <string name="display_no_gpu">Direct3D è disegnato dal processore, senza la GPU del telefono</string>
@@ -128,6 +144,8 @@
     <string name="capture_off">Il mouse è di nuovo condiviso con Android.</string>
     <string name="bar_own_window">Finestra separata</string>
     <string name="bar_shortcut">Aggiungi a schermata Home</string>
+    <string name="bar_start_home">Start nella schermata Home</string>
+    <string name="bar_start_listed">Start tra le app di Android</string>
     <string name="bar_storage">Memoria del telefono</string>
     <string name="bar_again">Reinstalla Windows</string>
     <string name="bar_log">Log</string>
@@ -136,6 +154,7 @@
     <string name="no_shortcuts">Questa schermata Home non accetta scorciatoie.</string>
 
     <!-- The mouse dock -->
+    <string name="pointer_size">Dimensioni puntatore: %1$d%%</string>
     <string name="mouse_dock">Pulsanti del mouse</string>
     <string name="mouse_dock_off">Tocco: pulsante sinistro. Due dita: pulsante destro. Pressione lunga: trascina.</string>
     <string name="mouse_left">Sinistro</string>
@@ -192,7 +211,9 @@
     <string name="report_title">Controllalo, poi invialo</string>
     <string name="report_github">Salva e apri GitHub</string>
     <string name="report_share">Condividi</string>
-    <string name="report_saved">Il log è stato salvato</string>
+    <string name="report_what">Che cosa non va, in poche parole?</string>
+    <string name="report_example">Telegram si chiude dopo l’accesso</string>
+    <string name="report_program">Riguarda un solo programma</string>
     <string name="report_attach">È un file di testo sul tuo telefono:\n\n%1$s\n\nAllegalo all\'ultimo campo del modulo su GitHub: tocca il campo, poi \"Paste, drop, or click to add files\". I nomi dei tuoi file e gli indirizzi web sono stati rimossi; puoi aprirlo prima di inviarlo.</string>
     <string name="report_open">Apri GitHub</string>
     <string name="report_copied">Il report è stato copiato. Incollalo nell\'ultimo campo del modulo.</string>
@@ -201,8 +222,6 @@
     <string name="update_save">L\'installazione chiude Windows, quindi prima salva il tuo lavoro.</string>
     <string name="update_no_news">Impossibile caricare le novità. Le trovi nella pagina di download.</string>
     <string name="update_now">Aggiorna</string>
-    <string name="update_loading">Download di PocketNT %1$s</string>
-    <string name="update_failed">Impossibile scaricare l\'aggiornamento</string>
     <string name="update_get">Pagina di download</string>
     <string name="update_skip">Salta questa versione</string>
     <string name="update_looking">Ricerca di una nuova versione…</string>
@@ -268,4 +287,55 @@
     <string name="add32_working">Completato: %1$d%%.</string>
     <string name="add32_stop">Interrompi</string>
     <string name="add32_again">Questa installazione di Windows non ha la versione che PocketNT installa ora. Usa \"Reinstalla Windows\" per averne una che esegue i programmi a 32 bit.</string>
+    <string name="display_res_label">Risoluzione: %1$d × %2$d</string>
+    <string name="display_res_native">Nativa</string>
+    <string name="display_res_custom">Personalizzata</string>
+    <string name="kept_title">Quando Android chiude Windows</string>
+    <string name="kept_what">Che cosa fare</string>
+    <string name="kept_phone">Attiva le opzioni sviluppatore</string>
+    <string name="kept_phone_about">Tocca sette volte il numero build. Su alcuni telefoni si trova in «Informazioni software».</string>
+    <string name="kept_developer_about">Un interruttore nelle opzioni sviluppatore. Windows può così avere tutti i processi che gli servono.</string>
+    <string name="kept_battery">Consenti a PocketNT di funzionare in background</string>
+    <string name="kept_battery_about">In Batteria scegli l\'impostazione senza limitazioni.</string>
+    <string name="kept_more">Ulteriori informazioni</string>
+    <string name="bar_clean">Libera spazio</string>
+    <string name="clean_looking">Ricerca di ciò che si può eliminare…</string>
+    <string name="clean_nothing">Non c\'è nulla da liberare.</string>
+    <string name="clean_about">Si possono liberare %1$s: file temporanei, pagine web conservate dai browser e resti di programmi che non ci sono più. I tuoi file restano. Per farlo Windows si riavvia: prima salva il tuo lavoro.</string>
+    <string name="clean_doing">Liberazione dello spazio…</string>
+    <string name="clean_done">%1$s liberati</string>
+    <string name="display_zoom">Zoom con due dita</string>
+    <string name="programs_basics">Programmi di base</string>
+    <string name="programs_everyday">Strumenti di tutti i giorni</string>
+    <string name="program_find">Trova i file dal nome</string>
+    <string name="kept_developer">Disattiva limitazioni per i processi secondari</string>
+
+    <!-- About, and the wish for a star on GitHub -->
+    <string name="star_title">Ti piace PocketNT?</string>
+    <string name="star_why">È gratuito e open source. Una stella su GitHub ci incoraggia ad andare avanti.</string>
+    <string name="star_give">Dai una stella al progetto</string>
+    <string name="star_given">L’ho già data</string>
+    <string name="star_asked">Hai dato una stella?</string>
+    <string name="star_not_yet">Non ancora</string>
+    <string name="star_thanks">Grazie! Per noi significa molto.</string>
+    <string name="about">Informazioni su PocketNT</string>
+    <string name="about_version">Versione %1$s</string>
+    <string name="about_updates">Cerca una nuova versione</string>
+    <string name="about_site">Sito web</string>
+    <string name="about_source">Codice sorgente su GitHub</string>
+    <string name="about_license">Licenza: GNU GPL 3.0</string>
+    <string name="bar_external">Schermo esterno</string>
+    <string name="bar_external_phone">Schermo del telefono</string>
+    <string name="display_external_auto">Mostra automaticamente sullo schermo esterno</string>
+    <string name="display_external_auto_about">Quando si collega un monitor esterno, Windows vi appare automaticamente e il telefono diventa un touchpad.</string>
+    <string name="display_external_fill">Riempi lo schermo esterno (estendi)</string>
+    <string name="display_external_fill_about">Estende il desktop a tutto lo schermo esterno senza bande nere. Utile quando un monitor 16:10 riceve un segnale 16:9.</string>
+    <string name="external_none">Nessuno schermo esterno collegato.</string>
+    <string name="external_pick">Scegli lo schermo esterno</string>
+    <string name="external_failed">Impossibile mostrare Windows sullo schermo esterno.</string>
+    <string name="external_notif_text">Schermo esterno: %1$s</string>
+    <string name="external_return_phone">Torna al telefono</string>
+    <string name="external_return_short">Telefono</string>
+    <string name="external_touchpad_title">Modalità touchpad</string>
+    <string name="external_touchpad_hint">1 dito: sposta · Tocco: clic · 2 dita: scorri / clic destro · Tieni premuto: trascina</string>
 </resources>

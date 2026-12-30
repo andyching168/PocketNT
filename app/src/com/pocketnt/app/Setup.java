@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Uri;
@@ -32,8 +34,6 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -100,7 +100,14 @@ final class Setup {
         scroll.setFitsSystemWindows(true);
         // After an interrupted download the user has been through the first pages.
         boolean goOn = back == null && prefs.getBoolean("terms accepted", false) && image.part(activity) > 0;
-        show(goOn ? Page.GET : Page.LANGUAGE);
+        int ended = prefs.getInt("setup step", -1);
+        if (ended >= 0 && prefs.getBoolean("terms accepted", false)) {
+            // A step without an end: the app was gone before it.
+            story(-1, "ended by Android " + prefs.getString("setup story", ""));
+            fail(string(R.string.setup_killed, string(STEPS[Math.min(ended, 2)])), false);
+        } else {
+            show(goOn ? Page.GET : Page.LANGUAGE);
+        }
         return scroll;
     }
 
@@ -158,23 +165,12 @@ final class Setup {
         about(string(back == null ? R.string.language_about : R.string.again_about));
         String unfit = Kernel.unfit(activity);
         if (unfit != null) card().addView(text(unfit, 15, R.color.warning));  // better to know before the download
-        RadioGroup group = new RadioGroup(activity);
-        final boolean few = WindowsImage.ALL.length <= 4;
-        for (int i = 0; i < WindowsImage.ALL.length; i++) {
-            if (!few && i != 0 && WindowsImage.ALL[i] != image) continue;  // the others are one step away
-            RadioButton b = new RadioButton(activity);
-            b.setId(i + 1);
-            b.setText(WindowsImage.ALL[i].name);
-            b.setTextColor(color(R.color.ink));
-            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-            b.setMinHeight(dp(48));
-            b.setPadding(dp(8), 0, dp(24), 0);
-            group.addView(b);
-            if (WindowsImage.ALL[i] == image) group.check(i + 1);
-        }
-        group.setOnCheckedChangeListener((g, id) -> image = WindowsImage.ALL[id - 1]);
-        col.addView(group);
-        if (!few) col.addView(button(R.string.get_change, v -> chooseWindows()), new LinearLayout.LayoutParams(-2, -2));
+        Button choice = button(R.string.get_change, v -> chooseWindows());
+        choice.setText(image.name + "  \u25BE");
+        choice.setContentDescription(string(R.string.get_change) + ": " + image.name);
+        LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(-2, -2);
+        at.setMarginStart(-around(choice));
+        col.addView(choice, at);
         TextView note = text(string(R.string.language_note), 13, R.color.faint);
         note.setPadding(0, dp(4), 0, dp(16));
         col.addView(note);
@@ -186,7 +182,7 @@ final class Setup {
         else row(col, next, button(R.string.again_back, v -> back.run()));
     }
 
-    /** All languages there are images in. */
+    /** All languages there are images in: a list that scrolls. */
     private void chooseWindows() {
         String[] names = new String[WindowsImage.ALL.length];
         for (int i = 0; i < names.length; i++) names[i] = WindowsImage.ALL[i].name;
@@ -266,13 +262,16 @@ final class Setup {
     // The three lines of the page at work, and what is behind them.
     private final TextView[] amounts = new TextView[3];
     private final ProgressBar[] bars = new ProgressBar[3];
-    private Button pause;
+    private TextView net;  // what is wrong with the connection
+    private Button pause, again;
     private boolean downloads;
+    private volatile Flow flow;
+    private String amount = "";  // of the download
 
     private void work() {
         title(R.string.work_title);
         about(string(R.string.work_about));
-        int[] names = {R.string.work_download, R.string.work_check, R.string.work_install};
+        int[] names = STEPS;
         LinearLayout card = card();
         for (int i = 0; i < 3; i++) {
             LinearLayout line = new LinearLayout(activity);
@@ -286,11 +285,48 @@ final class Setup {
             card.addView(line);
             card.addView(bars[i], new LinearLayout.LayoutParams(-1, -2));
         }
+        card.addView(net = text("", 15, R.color.warning));
+        net.setPadding(0, dp(8), 0, 0);
+        net.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        net.setVisibility(View.GONE);
+        again = button(R.string.net_retry, v -> {
+            Flow f = flow;
+            if (f == null) return;
+            if (Flow.metered(activity)) f.paid = true;  // the button says so
+            f.now = true;
+        });
+        again.setVisibility(View.GONE);
         pause = button(R.string.work_pause, v -> cancel());
         Button cancel = button(R.string.cancel, v -> stop());
-        if (downloads) row(col, pause, cancel);
+        if (downloads) row(col, pause, cancel, again);  // last: the others stay where they are
         else row(col, cancel);
+        main.removeCallbacks(watch);
+        if (downloads) watch.run();
     }
+
+    /** Nothing calls while nothing comes: this looks by itself. */
+    private final Runnable watch = new Runnable() {
+        @Override
+        public void run() {
+            if (page != Page.WORK || !working) return;
+            main.postDelayed(this, 1000);
+            Flow f = flow;
+            boolean on = downloading && f != null;
+            Integer wrong = null;
+            boolean costs = false;
+            if (on) {
+                f.look();
+                wrong = f.problem(activity);
+                costs = f.stalled() && !f.paid && Flow.metered(activity);
+                if (!amount.isEmpty()) amounts[0].setText(amount + f.speedText());
+            }
+            String say = costs ? string(R.string.metered_about, gb(image.size - image.part(activity))) : wrong == null ? "" : string(wrong);
+            if (!say.contentEquals(net.getText())) net.setText(say);
+            net.setVisibility(say.isEmpty() ? View.GONE : View.VISIBLE);
+            again.setText(string(costs ? R.string.metered_button : R.string.net_retry));
+            again.setVisibility(on && f.stalled() ? View.VISIBLE : View.GONE);
+        }
+    };
 
     private void ready() {
         title(R.string.ready_title);
@@ -321,15 +357,20 @@ final class Setup {
 
     private void askForData() {
         ConnectivityManager net = activity.getSystemService(ConnectivityManager.class);
+        metered = false;
         if (net.getActiveNetwork() == null || !net.isActiveNetworkMetered()) {
             begin(null, true);
             return;
         }
         new AlertDialog.Builder(activity).setTitle(string(R.string.metered_title))
                 .setMessage(string(R.string.metered_about, gb(image.size - image.part(activity))))
-                .setPositiveButton(R.string.metered_button, (d, w) -> begin(null, true))
-                .setNegativeButton(R.string.cancel, null).show();
+                .setPositiveButton(R.string.metered_button, (d, w) -> {
+                    metered = true;
+                    begin(null, true);
+                }).setNegativeButton(R.string.cancel, null).show();
     }
+
+    private boolean metered;  // the user agreed to a connection that may cost money
 
     private void pick() {
         // Image files have no type of their own that every file manager knows.
@@ -420,11 +461,18 @@ final class Setup {
         activity.askForNotifications();
         kept = null;
         WindowsImage from = image;
+        Flow way = new Flow();
+        way.paid = metered;
+        flow = way;
+        amount = "";
         run(file == null, () -> {
             Uri f = file;
             if (f == null) {
                 downloading = true;
-                f = from.download(activity, (at, of, waiting) -> progress(0, at, of, waiting));
+                f = from.download(activity, way, (at, of, waiting) -> {
+                    way.at(at);
+                    return progress(0, at, of, waiting);
+                });
                 downloading = false;
                 main.post(() -> pause.setVisibility(View.GONE));
             }
@@ -461,13 +509,26 @@ final class Setup {
 
     private long shown;
 
+    private static final int[] STEPS = {R.string.work_download, R.string.work_check, R.string.work_install};
+    private volatile int step, told;  // of STEPS, and how far, in %
+
+    /** For the report, and for the next start if the app is ended. `at` is of STEPS, -1 when nothing goes on. */
+    private void story(int at, String what) {
+        prefs.edit().putInt("setup step", at).putString("setup story", what).apply();
+    }
+
     /** Called by the thread at work, often. */
     private boolean progress(int line, long at, long of, boolean waiting) {
         long now = System.nanoTime();
         if (now - shown > 300e6 || at == of) {
             shown = now;
             int percent = (int) (at * 100 / of);
-            String amount = waiting ? string(R.string.work_waiting) : string(R.string.work_amount, gb(at), gb(of));
+            if (line != step || Math.abs(percent - told) >= 5) {
+                step = line;
+                told = percent;
+                story(line, "at " + new String[] {"download", "check", "install"}[line] + ", " + percent + " %, with " + gb(free()) + " of storage left");
+            }
+            String amount = string(R.string.work_amount, gb(at), gb(of));
             main.post(() -> {
                 if (page != Page.WORK) return;
                 for (int i = 0; i < line; i++) {
@@ -475,9 +536,10 @@ final class Setup {
                     amounts[i].setText("✓");
                 }
                 bars[line].setProgress((int) (at * 1000 / of));
-                amounts[line].setText(amount);
+                if (line == 0) this.amount = amount;
+                amounts[line].setText(line == 0 && flow != null ? amount + flow.speedText() : amount);
             });
-            SessionService.progress(activity, percent, new int[] {R.string.work_download, R.string.work_check, R.string.work_install}[line]);
+            SessionService.progress(activity, percent, waiting ? R.string.work_waiting : STEPS[line]);
         }
         return !cancelled;
     }
@@ -542,6 +604,9 @@ final class Setup {
         WindowsImage from = image;
         activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         SessionService.startSetup(activity);
+        step = download ? 0 : 1;
+        told = 0;
+        story(step, "at the start");
         show(Page.WORK);
         new Thread(() -> {
             // The screen may go off once the user is elsewhere; the processor should not.
@@ -550,24 +615,31 @@ final class Setup {
             awake.acquire(6 * 3600 * 1000L);
             String why = null;
             boolean space = false, ok = false;
+            Exception reason = null;
             try {
                 work.run();
                 ok = true;
             } catch (InterruptedException e) {
+                reason = e;
                 if (discard) from.delete(activity);
             } catch (WindowsImage.Gone e) {
+                reason = e;
                 why = string(R.string.error_gone);
             } catch (WindowsImage.NoConnection e) {
+                reason = e;
                 why = string(R.string.error_connection);
             } catch (WindowsImage.Damaged e) {
+                reason = e;
                 why = string(R.string.error_damaged);
             } catch (IOException | RuntimeException e) {
                 Log.i(Kernel.TAG, "setup", e);
+                reason = e;
                 space = free() < 100_000_000;
-                why = space ? string(R.string.error_space, gb(ROOT), gb(free())) : string(R.string.error_setup, e.getMessage());
+                why = space ? string(R.string.error_space, gb(ROOT), gb(free())) : string(R.string.error_setup, string(STEPS[step]) + ": " + e.getMessage());
             }
             process = null;
             downloading = false;
+            story(-1, ok ? "done" : (reason instanceof InterruptedException ? "stopped by the user " : "stopped by " + reason + " ") + prefs.getString("setup story", ""));
             if (!ok) Kernel.deleteTree(kernel.newRoot());
             awake.release();
             boolean finished = ok, isSpace = space;
@@ -663,8 +735,19 @@ final class Setup {
 
     private void add(LinearLayout to, Button b) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-        lp.setMarginStart(to.getChildCount() > 0 ? dp(4) : -dp(4));  // a button has 4 dp around it
+        lp.setMarginStart(to.getChildCount() > 0 ? dp(4) : -around(b));
         to.addView(b, lp);
+    }
+
+    /** The empty space around a button: 4 dp on most phones, none on Samsung's, where a button moved by it is cut off. */
+    private static int around(Button b) {
+        Drawable d = b.getBackground();
+        int space = d.getOpticalInsets().left;
+        if (d instanceof LayerDrawable && ((LayerDrawable) d).getNumberOfLayers() > 0) {  // the space is that of the shape in the ripple
+            LayerDrawable all = (LayerDrawable) d;
+            space = Math.max(space, all.getLayerInsetLeft(0) + all.getDrawable(0).getOpticalInsets().left);
+        }
+        return space;
     }
 
     private TextView text(String s, int sp, int colorId) {

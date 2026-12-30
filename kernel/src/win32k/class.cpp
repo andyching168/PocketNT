@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "../boot.hpp"
+#include "../image.hpp"
 #include "../log.hpp"
 #include "../nls.hpp"
 #include "../syscall.hpp"
@@ -33,6 +34,14 @@ constexpr u64 extra = 0x58;
 }  // namespace cls
 
 }  // namespace
+
+// The name in the ANSI code page: GetClassNameA reads it from the class's memory, without asking the kernel.
+u64 ansi_name(const std::u16string& name) {
+    const std::string a = cp_from_utf16(g_config.acp, name);
+    const u64 h = heap_alloc(a.size() + 1);
+    std::memcpy(gp<void>(h), a.c_str(), a.size() + 1);
+    return h;
+}
 
 Name read_name(u64 p, bool large) {
     Name n;
@@ -117,6 +126,7 @@ u16 add_class(WndClass* k, const Name& plain, Name versioned, u64 menu_a, u64 me
     *gp<u64>(p + cls::hModule) = k->hinst;
     *gp<u64>(p + cls::hbrBackground) = k->background;
     *gp<i32>(p + cls::cbwndExtra) = k->cbwnd;
+    *gp<u64>(p + kClassNameA) = ansi_name(name);
     classes().all.push_back(k);
     PN_TRACE("[win32k] class '%s' atom %x fnid %x", narrow(name).c_str(), k->atom, k->fnid);
     return k->atom;
@@ -157,6 +167,11 @@ void register_system_classes(Call& c) {
     done = true;
     {
         u64 psi = server_info();
+        // Those of DDE are user32's own. It registers them by name, and makes their windows by the atoms from here.
+        static const char16_t* const dde[] = {u"DDEMLEvent", u"DDEMLMom", u"DDEML16Bit", u"DDEMLAnsiClient", u"DDEMLUnicodeClient",
+                                              u"DDEMLAnsiServer", u"DDEMLUnicodeServer"};
+        for (u32 i = 0; i < std::size(dde); ++i)
+            if (u16 atom = 0; nt_success(atom_add(user_atoms(), dde[i], atom))) gp<u16>(psi + srv::atomSysClass)[8 + i] = atom;
         for (const SystemClass& sc : kSystemClasses) {
             auto* k = shm_new<WndClass>();
             k->style = sc.style | 0x4000;  // CS_GLOBALCLASS
@@ -228,9 +243,22 @@ NTSYS(NtUserUnregisterClass) {
         *gp<u64>(menu + 8) = *gp<u64>(k->cls + cls::menuNameW);
         *gp<u64>(menu + 16) = 0;
     }
+    heap_free(*gp<u64>(k->cls + kClassNameA));
     heap_free(k->cls);
     shm_delete(k);
     return 1;
+}
+
+// A class's procedure for who takes text as ANSI, or as Unicode. The controls have one for each: Delphi's programs make their
+// own classes of them, and give these ANSI text.
+static u64 proc_for(Call& c, const WndClass& k, bool ansi) {
+    const bool is_ansi = k.flags & 2;
+    if (is_ansi == ansi) return k.wndproc;
+    if (k.system)
+        for (const SystemClass& sc : kSystemClasses)
+            if (sc.fnid == k.fnid)
+                if (const u64 p = client_pfn(c, sc.pfn, ansi)) return p;
+    return call_proc_handle(c, k.wndproc, is_ansi);
 }
 
 // NtUserGetClassInfoEx(hInstance, PUNICODE_STRING, WNDCLASSEXW*, LPWSTR* MenuName, bAnsi) -> atom
@@ -246,7 +274,7 @@ NTSYS(NtUserGetClassInfoEx) {
     u64 wc = c.arg(2);
     if (wc) {
         *gp<u32>(wc + 0x04) = k->style;
-        *gp<u64>(wc + 0x08) = k->wndproc;
+        *gp<u64>(wc + 0x08) = proc_for(c, *k, c.arg32(4) != 0);
         *gp<i32>(wc + 0x10) = k->cbcls;
         *gp<i32>(wc + 0x14) = k->cbwnd;
         *gp<u64>(wc + 0x18) = k->hinst;
@@ -283,6 +311,10 @@ static u64 set_class_long(Call& c, u64 v, bool wide) {
     if (!w) return 0;
     WndClass& k = *w->cls;
     i32 index = static_cast<i32>(c.arg32(1));
+    if (!wide && !g_wow && (index == -8 || index == -10 || index == -12 || index == -14 || index == -16 || index == -24 || index == -34)) {
+        set_last_error(c, 1413);  // ERROR_INVALID_INDEX
+        return 0;
+    }
     bool ansi = c.arg32(3) != 0;
     u64 old = 0;
     switch (index) {
@@ -349,6 +381,7 @@ void classes_gone(u32 pid) {
     auto& all = classes().all;
     for (size_t i = 0; i < all.size();) {
         if (all[i]->pid == pid && all[i]->windows <= 0) {
+            heap_free(*gp<u64>(all[i]->cls + kClassNameA));
             heap_free(all[i]->cls);
             shm_delete(all[i]);
             all.erase(all.begin() + static_cast<ptrdiff_t>(i));

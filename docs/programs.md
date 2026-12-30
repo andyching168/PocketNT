@@ -5,14 +5,15 @@ a Pixel 10 Pro ([scripts/test_apps.sh](../scripts/test_apps.sh)): one with windo
 fault, one for the console has to do some work of its kind and print the right thing. That is a beginning, and no promise that
 everything in a program works. [Tell us](https://github.com/everettjf/PocketNT/issues/new/choose) of what you tried, whether it works or not.
 
-Last tested with PocketNT 0.2.5 and Windows 11 26H2. The website has [the same list to search](https://pocketnt.com/software), made from the tables below.
+Last tested with PocketNT 0.2.6 and Windows 11 26H2, and those that need a newer version with that. The website has [the same list to search](https://pocketnt.com/software), made from the tables below.
 
 ## With one tap
 
-**Get programs** in the menu installs Google Chrome, VLC, Notepad++ and 7-Zip. The app downloads each from its maker's own site and
-unpacks it inside Windows ([get.cmd](../app/res/raw/get.cmd)), so a 32-bit installer is no obstacle, and puts it on
-the desktop and in Start. Everything but Chrome, which is always the newest, is checked against a known SHA-256. Chrome installed
-this way does not update itself: install it again for a newer one.
+**Get programs** in the menu installs the basics, Google Chrome, VLC, Notepad++ and 7-Zip, and as an everyday tool Everything, which finds files
+by their name. The app downloads each from its maker's own site and unpacks it inside Windows ([get.cmd](../app/res/raw/get.cmd)), so a 32-bit installer is no obstacle, and puts it on
+the desktop and in Start. It is the newest version: Google has it always at the same address, and for the others the lists of
+[Scoop](https://scoop.sh), a package manager for Windows, have the address of the maker's file for ARM64 and its SHA-256. Without them the app
+takes the version it knows. Nothing installed this way updates itself: install it again for a newer one.
 
 ## With windows
 
@@ -24,7 +25,13 @@ this way does not update itself: install it again for a newer one.
 | [WinMerge](https://winmerge.org/) | 2.16.60.2 | the ARM64 zip. The installer is an x86 program |
 | [SumatraPDF](https://www.sumatrapdfreader.org/) | 3.6.1 | the ARM64 installer or zip |
 | [VLC](https://www.videolan.org/) | 3.0.24 | the ARM64 7z, with 7-Zip. The installer is an x86 program |
-| [Visual Studio Code](https://code.visualstudio.com/) | 1.151.1 | the ARM64 zip. The installer is an x86 program |
+| [Visual Studio Code](https://code.visualstudio.com/) | 1.151.1 | the ARM64 installer or zip. Its terminal, Git and an extension were tried |
+| [Visual Studio 2026](https://visualstudio.microsoft.com/) Community | 18.13 | its installer, from 0.2.10 on, with *Desktop development with C++*, which takes about 11 GB. A new MFC program was built and started without debugging (Ctrl+F5). **The debugger does not work yet**, and we did not sign in |
+| [Microsoft 365 Apps for enterprise](https://learn.microsoft.com/en-us/microsoft-365-apps/deploy/about-microsoft-365-apps) | 16.0.20729 | Word, Excel and PowerPoint open documents, **to look at them only**; see [below](#microsoft-office) |
+| [Discord](https://discord.com/) | 1.0.67 | the ARM64 installer, from 0.2.10 on. We did not sign in, so voice and video are **not tried** |
+| [Zed](https://zed.dev/) | 1.33.0 | the ARM64 installer. It draws with the GPU |
+| [Anki](https://apps.ankiweb.net/) | 26.11 | the ARM64 MSI |
+| [Prism Launcher](https://prismlauncher.org/) | 12.0.0 | the ARM64 installer. Its window opens. Minecraft needs an account and is **not tried** |
 | [Paint.NET](https://www.getpaint.net/) | 5.2.1 | the portable ARM64 zip. Brings its own .NET |
 | [HandBrake](https://handbrake.fr/) | 1.12.0 | the ARM64 zip. Needs [.NET 10](#net) |
 | [Firefox](https://www.mozilla.org/firefox/) | 162.0.2 | the ARM64 installer. Before 0.2.5, with *Take out the program*; see [below](#installers). Windows' H.264 decoder does not run in it |
@@ -36,18 +43,65 @@ this way does not update itself: install it again for a newer one.
 | [gVim](https://www.vim.org/) | 9.2.1584 | the ARM64 zip. It asks at the first start whether to register itself |
 | [mpv](https://mpv.io/) | 0.42.0 | the ARM64 build |
 | [OpenTTD](https://www.openttd.org/) | 16.0 | the ARM64 zip |
+| [SuperTuxKart](https://supertuxkart.net/) | 1.5 | the ARM64 zip, from 0.3.0 on. Races were driven, at more than 100 pictures a second in a window |
+| [Luanti](https://www.luanti.org/) | 5.18.1 | the zip, from 0.3.0 on |
+| [Teeworlds](https://www.teeworlds.com/) | 0.7.5 | the zip, from 0.3.0 on |
+| [mGBA](https://mgba.io/) | 0.11.0 | the 64-bit archive, from 0.3.0 on. Tried with a small program of our own, not with a game |
 | [DOSBox-X](https://dosbox-x.com/) | 2026.12.01 | the ARM64 zip. It asks for a folder first |
 | [Godot](https://godotengine.org/) | 4.8 | the ARM64 zip. Its project manager was tried |
 | [Zen](https://zen-browser.app/) | 1.28b | the ARM64 installer, as for Firefox: see [below](#installers) |
 | [PicView](https://picview.org/) | 5.3.1 | the ARM64 zip. Its window opens, **but the picture stays gray** |
-| [Google Chrome](https://www.google.com/chrome/) | the newest | *Get programs* in the menu, with one tap |
+| [Google Chrome](https://www.google.com/chrome/) | the newest | *Get programs* in the menu, with one tap, or Chrome's own installer |
 | [Helium](https://helium.computer/) | 0.23.4.1 | the ARM64 installer. Before 0.2.5, with *Take out the program*; see [below](#installers) |
 | [Microsoft Edge](https://www.microsoft.com/edge) | 158 | comes with Windows. Its own PDF viewer **stays empty**: use SumatraPDF |
+
+### Microsoft Office
+
+Windows' licence service does not run in PocketNT. So Office installs, but documents open only in Microsoft's
+[viewer mode](https://learn.microsoft.com/en-us/microsoft-365-apps/licensing-activation/overview-viewer-mode), to read and print. Only
+Microsoft 365 Apps for enterprise has that mode, not Office Home, Family or 2024; the file below installs it. It needs about 10 GB of free space.
+
+1. Get Microsoft's [Office Deployment Tool](https://www.microsoft.com/en-us/download/details.aspx?id=49117) and unpack it into a folder, such as `C:\Office`.
+2. Save this there as `office.xml`:
+
+   ```xml
+   <Configuration>
+     <Add OfficeClientEdition="64" Channel="Current">
+       <Product ID="O365ProPlusRetail">
+         <Language ID="en-us" />
+         <ExcludeApp ID="Access" />
+         <ExcludeApp ID="Groove" />
+         <ExcludeApp ID="Lync" />
+         <ExcludeApp ID="OneDrive" />
+         <ExcludeApp ID="OneNote" />
+         <ExcludeApp ID="Outlook" />
+         <ExcludeApp ID="OutlookForWindows" />
+         <ExcludeApp ID="Publisher" />
+         <ExcludeApp ID="Teams" />
+       </Product>
+     </Add>
+   </Configuration>
+   ```
+
+3. In the Command Prompt, `cd C:\Office` and `setup.exe /configure office.xml`. Leave PocketNT on the screen: Android cuts the network of an app that is not.
+   After some 20 minutes it says that something went wrong, **error 30015-11**. That is the licence; the programs are there all the same. Close it.
+4. Allow the viewer mode. Both lines are needed: without them, Word closes with an error.
+
+   ```bat
+   reg add HKLM\SOFTWARE\Microsoft\Office\ClickToRun\Configuration /v SharedComputerLicensing /t REG_SZ /d 1 /f
+   reg add HKLM\SOFTWARE\Policies\Microsoft\Office\16.0\Common\Licensing /v ViewerMode /t REG_DWORD /d 1 /f
+   ```
+
+Who has an account leaves out the second line. Word then asks to sign in; what comes after that is **not tried**.
 
 ## For the console
 
 | Program | What to get | Tested |
 | --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs) | its installer for PowerShell, or npm | its screen draws and takes keys, up to the sign-in. What comes after needs an account and is **not tried** |
+| [Codex](https://developers.openai.com/codex) | its installer for PowerShell, or npm | the same, up to the sign-in; the rest is **not tried**. PocketNT does not enforce the walls that its sandbox builds |
+| [Grok Build](https://docs.x.ai/build/overview) | its installer for PowerShell | the same, up to the sign-in; the rest is **not tried** |
+| [OpenCode](https://opencode.ai/) 2.6.7 | the ARM64 zip | its screen draws and takes text |
 | [Git](https://git-scm.com/) 2.56.1.2 | MinGit, the ARM64 zip | a repository with a commit; a clone over HTTPS |
 | [Node.js](https://nodejs.org/) 26.15.1 | the ARM64 zip | a web server that asks itself, a child process, `npm install` with its npm |
 | [Python](https://www.python.org/) 3.15.3 | the embeddable ARM64 zip | SQLite, a child process |
@@ -85,7 +139,14 @@ version where there is one: it starts faster and needs less memory.
 | [Snes9x](https://www.snes9x.com/) 1.63 | the x64 zip | its window opens. **No sound**: it wants XAudio2 |
 | [Daggerfall Unity](https://www.dfworkshop.net/) | the x64 zip | reaches its menu, drawn by the GPU |
 | [MoreLogin](https://www.morelogin.com/) 2.77.0 | its installer, with 7-Zip | its window opens. We did not log in, so what comes after is **not tried** |
+| [Steam](https://store.steampowered.com/about/) | its installer | installs, updates itself and shows its sign-in. We did not sign in, so games are **not tried** |
+| [Discord](https://discord.com/) 1.0.9275 | its installer | installs and shows its sign-in, since 0.2.10. We did not sign in. The ARM64 one is the better choice |
+| [LINE](https://line.me/) 26.7 | its installer | installs, and shows its sign-in with the QR code, since 0.2.7. We did not sign in, so what comes after is **not tried** |
 | [Visual C++ libraries](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) | Microsoft's `vc_redist.x64.exe` | installs |
+| [Laragon](https://laragon.org/) 8.11.0 | the portable zip | its window and menu, since 0.2.11. Apache with PHP starts and shows its page in Edge. MySQL was **not tried** |
+| [MetaTrader 5](https://www.metatrader5.com/) | its installer | installs; charts and lists, with scroll bars since 0.2.11. We did not sign in, so trading is **not tried** |
+| [PotPlayer](https://potplayer.daum.net/) | the 64-bit installer | plays video in the right colours, since 0.2.11 |
+| [ShareX](https://getsharex.com/) 22.5.0 | the portable x64 zip | captures a region of the screen, since 0.2.11 |
 | [WinRust](https://github.com/HuhDept/WinRust) 0.9.0 | its installer | a desktop of its own: taskbar, Start and file manager work. Its file search **does not get installed**: it needs the Task Scheduler |
 
 ## For x86 (32-bit)
@@ -105,6 +166,7 @@ version where there is one: it starts faster and needs less memory.
 | [MPC-HC](https://github.com/clsid2/mpc-hc) 2.8.7 | the x86 zip | its window opens |
 | [Python](https://www.python.org/) 3.15.3 | the win32 zip | a script |
 | [Visual C++ libraries](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) | Microsoft's `vc_redist.x86.exe` | installs |
+| [Visual C++ 2005 and 2008 libraries](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) | the MSIs in Microsoft's `vcredist_x86.exe` | install, and programs find their DLLs; 2005 takes minutes |
 | [ZeroTier One](https://www.zerotier.com/download/) | its MSI | installs, **but its network** needs a driver and cannot work |
 
 ## Reported by users
@@ -113,9 +175,9 @@ We have not tried these ourselves: people who use PocketNT told us of them, on G
 
 | Program | For | What was reported |
 | --- | --- | --- |
-| [PPSSPP](https://www.ppsspp.org/) | ARM64 | plays with Direct3D 11 at several times the speed of the console, on an Adreno 610 ([#91](https://github.com/everettjf/PocketNT/issues/91)). Vulkan and OpenGL **do not work** |
+| [PPSSPP](https://www.ppsspp.org/) | ARM64 | plays with Direct3D 11 at several times the speed of the console, on an Adreno 610 ([#91](https://github.com/everettjf/PocketNT/issues/91)). Vulkan **does not work**; OpenGL was not tried again since 0.3.0 |
 | [CPU-Z](https://www.cpuid.com/softwares/cpu-z.html) | ARM64 | opens and runs its benchmark, **but opens slowly** ([#49](https://github.com/everettjf/PocketNT/issues/49)) |
-| [Prism Launcher](https://prismlauncher.org/) | ARM64 | its window opens. **Minecraft itself was not reported yet** |
+| [Telegram Desktop](https://desktop.telegram.org/) | ARM64, x64, x86 | installs and starts, up to the login, by the author of the fix ([#306](https://github.com/everettjf/PocketNT/pull/306)) |
 | [AB Download Manager](https://abdownloadmanager.com/) | not said | downloads files |
 
 More programs and games are next. [Tell us](https://github.com/everettjf/PocketNT/issues/new/choose) of those you tried.
@@ -157,7 +219,8 @@ these libraries has it in `C:\Windows\System32`.
 | Program | Why |
 | --- | --- |
 | [Smooth](https://github.com/fursonek/smooth) 0.6.0 | starts, but draws wrongly: it is made with parts of Windows.UI.Composition that come [later](roadmap.md) |
-| Games and emulators that need OpenGL 3 or later, such as mGBA and Teeworlds | Windows itself brings OpenGL 1.1, the rest comes with a GPU's Windows driver |
+| Programs that need OpenGL 4 | PocketNT has OpenGL up to 3.3 |
+| [PuwBar](https://github.com/erikpuw/puwbar) 1.0.35 | installs, but has nothing to change: it works inside Windows' own taskbar, and PocketNT has [one of its own](use.md#start-and-the-taskbar) |
 | Settings, the Store and other packaged apps | need Windows' package platform and XAML, which come [later](roadmap.md#later) |
 | Remote Desktop Connection | it asks for the password in a window made with XAML |
 | Programs with a driver, such as virtual machines and some VPNs | drivers run in Windows' kernel, and there is none |

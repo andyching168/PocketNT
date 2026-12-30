@@ -13,6 +13,7 @@ enum class Account : u8 { User, System, LocalService, NetworkService };
 struct Token : Object {
     Token() : Object(ObjType::Token) {}
     Account account = Account::User;
+    u32 session = 1;
     bool impersonation = false;
     u8 level = 2;  // SECURITY_IMPERSONATION_LEVEL
     u64 enabled = 0;  // privileges, by their LUID
@@ -26,7 +27,11 @@ struct Token : Object {
 std::shared_ptr<Token> make_token(u64 state);
 // The parts that travel to another process, as one number.
 u64 token_state(Object* token);
-u64 system_token_state();
+// Privilege numbers start at 2, leaving bit 8 (privilege 0) free.
+// A zero state still describes the interactive user.
+constexpr u64 kSessionZero = 1ull << 8;
+constexpr u32 token_session(u64 state) { return state & kSessionZero ? 0 : 1; }
+u64 system_token_state(u32 session = 0);
 u64 user_token_state();  // what the user's programs start with
 std::shared_ptr<Token> process_token();  // the one this process runs with
 void set_process_token(u64 state);
@@ -35,9 +40,10 @@ std::shared_ptr<Token> effective_token();  // the thread's, else the process's
 // What a security descriptor allows a token. generic: what the generic rights to read, write, execute and
 // everything mean for the type of the object.
 u32 generic_rights(u32 mask, const u32* generic);
-// The rights that opening a file or pipe with this mask gives.
+// The rights that opening a file or pipe, or a registry key, with this mask gives.
 u32 file_rights(u32 mask);
-u32 allowed_access(u64 sd, const Token& who, const u32* generic);
+u32 key_rights(u32 mask);
+u32 allowed_access(u64 sd, const Token& who, const u32* generic, u64 self = 0);
 
 u32 write_sid(u64 at, u8 authority, std::initializer_list<u32> subs);
 u32 write_account_sid(u64 at, Account a);

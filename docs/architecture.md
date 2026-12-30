@@ -36,8 +36,10 @@ are. For everything in `C:\Windows` and `C:\Program Files`, `image.cpp` keeps a 
 (`rootfs.images`) that can be: laid out as in memory, and relocated to an address of its own, the same in every
 process. The pages of a DLL are then in memory once, and the phone can drop them and read them again. On the
 Pixel the desktop's 13 processes take about 255 MB this way and 620 MB without. A copy is made when an image is first
-used, and again when its file has changed. Android does not let an app run pages of a file that were written to,
-so code that a program patches becomes memory of its own (`vm.cpp`).
+used, and again when its file has changed. This also covers installed programs under the user's `AppData`; daily cleanup removes stale entries and trims
+the cache to 1 GiB. Verbose logs report the time spent mapping each image. Android does not
+let an app run pages of a file that were written to, so code that a program patches becomes memory of its own
+(`vm.cpp`).
 
 ## System calls
 
@@ -86,6 +88,7 @@ to be. What was not replaced traps, and the handler does its work.
 | Windows Notification Facility | `nt/wnf.cpp` |
 | File locks, share modes | `nt/lock.cpp` |
 | The mount manager | `nt/mount.cpp` |
+| Plug and Play: the devices that Device Manager lists | `nt/devices.cpp` |
 
 **Waits.** One lock guards all signal states of a process. A thread that blocks registers a
 `Waiter` that says what for: objects, a completion port, or an alert to itself. A signal wakes
@@ -125,7 +128,10 @@ x64 programs. What differs is listed in the file, and `image.cpp` applies it whe
 
 **Several versions of one DLL.** Windows makes an activation context from a program's manifest and the
 assemblies in WinSxS. Here (`sxs.cpp`) it says two things: common controls are always version 6, and
-where the DLLs of private assemblies are, which are directories next to the program.
+where the DLLs of assemblies are. Private assemblies are directories next to the program. Shared ones, such as the libraries
+of Visual C++ 2005 and 2008, are put into WinSxS by installers, through `sxs.dll`. Windows' own leaves that to its servicing service,
+which PocketNT does not have, so programs get `pntsxs.dll` (`driver/sxs`): it keeps shared assemblies as files, and passes the rest on to
+Windows' `sxs.dll`. Of several versions of a shared DLL, programs get the newest.
 
 **x64 programs.** PocketNT has no translator. Windows 11 for Arm brings one, Prism (`xtajit64.dll`), an ordinary DLL that `ntdll` loads
 into the process of an x64 program. System DLLs run in their x64 view, whose code is still ARM64 (Microsoft calls it
@@ -136,15 +142,19 @@ into the process of an x64 program. System DLLs run in their x64 view, whose cod
 - where a thread is to go on at an x64 address, after an exception, for instance, it goes to `KiUserEmulationDispatcher`;
 - a thread in translated code is not stopped where it is: the kernel rings the translator's doorbell, and the thread stops at the
   next x64 instruction where its registers are known;
+- the translator marks pages whose code it has translated as clean (`NtSetInformationVirtualMemory`). A write to one, by the program or by
+  the kernel for it, raises an exception that the translator handles: it forgets that code, and the write is done again. Without this
+  it would translate code beside data anew each time it runs;
 - x64 programs may read and write at any address in an order that ARM64 only guarantees at aligned ones: such an access
   faults, and the kernel does it;
-- the drivers for graphics and sound are also built for x64 (`pntd3d64.dll`, `pntaudio64.dll`).
+- the drivers for graphics and sound are also built for x64 (`pntd3d64.dll`, `pntaudio64.dll`), and so are `pntsxs64.dll` and `pntui64.dll`.
 
 **32-bit programs.** They run with Microsoft's `wow64.dll`, `wow64win.dll` and `xtajit.dll`, over the 32-bit DLLs in `SysWOW64`. A process
-has both: the 32-bit side below 4 GB, the 64-bit one above. `wow64.dll` turns most system calls into those of 64 bits; what it passes on as it is, the
+has both: the 32-bit side below 4 GB, the 64-bit one above, but for `xtajit.dll` at the end of the 4 GB.
+`wow64.dll` turns most system calls into those of 64 bits; what it passes on as it is, the
 kernel reads and writes in the 32-bit layout (`g_wow`): the parameters of window messages and hooks, requests to devices
 such as sockets, attributes and headers of messages between ports. The drivers for graphics and sound are also built
-for x86 (`pntd3d32.dll`, `pntaudio32.dll`).
+for x86 (`pntd3d32.dll`, `pntaudio32.dll`), as are `pntsxs32.dll` and `pntui32.dll`.
 
 **Job objects.** Processes can be put into jobs, with their limits and notifications. The limit on the
 number of processes and ending with the job are enforced; memory and time limits are only kept (`nt/job.cpp`).
@@ -152,6 +162,15 @@ number of processes and ending with the job are enforced; memory and time limits
 **Services.** Microsoft's `services.exe`, `lsass.exe` and `svchost.exe` run as they are. The
 kernel starts the service control manager when a program first looks for one of its ports, and
 the programs of `--system` run with the system's token.
+
+**Windows sessions.** System launches and service accounts start in session 0,
+interactive programs in session 1. A child takes its primary token's session.
+CSR uses `\Windows` in session 0 and `\Sessions\1\Windows` in session 1.
+The default directories for events, mutants, semaphores and sections are
+`\BaseNamedObjects` and `\Sessions\1\BaseNamedObjects`, respectively.
+`Local\` selects the default directory and `Global\` selects the first.
+Both sessions still share desktop state.
+See the [session tests and limits](user-boot.md).
 
 **The user.** Programs run as a user that Windows itself knows. On a new root the host starts
 `lsass.exe` once as Windows Setup would, since only then does it create its policy and accounts.
@@ -206,6 +225,10 @@ GDI. It lives in `kernel/src/win32k`.
 - **Text** (`font.cpp`). A TrueType reader (character maps, glyph outlines, metrics) and a
   scanline rasterizer that subsamples for smooth edges. Text falls back to Microsoft YaHei for
   characters the chosen font lacks.
+- **Game controllers** (`nt/pad.cpp`, `rawinput.cpp`). The app sends each state of one. For programs it is what an Xbox 360 controller
+  is on Windows, two devices: an XUSB interface, which `XInput1_4.dll` finds, opens and asks, and a HID device with a description that
+  `hid.dll` can read, for DirectInput and raw input. The configuration manager's requests, which SetupAPI makes too, find these
+  interfaces and no others, and list the two among the other devices (`nt/devices.cpp`); who registered for news of devices gets them through a WNF state.
 - **Input** (`input.cpp`). Pointer, key and character events come from the app, or as lines from
   `POCKETNT_INPUT`. `TranslateMessage` maps a US layout; text from the phone's keyboard
   arrives as characters. The host also tells the app where the pointer is and its shape; with the
@@ -275,10 +298,24 @@ program → d3d11.dll → pntd3d.dll ──ring and arenas──► pntgpu → V
   5) and are translated to SPIR-V once (`dxbc.cpp`). This translates a graphics language for
   the GPU, not processor instructions.
 
+  The driver speaks the interface of WDDM 2.0, which gives programs fences: one device signals what it
+  has drawn, and another, or the program, waits for it. New programs, browsers above all, pass textures
+  from device to device that way (`dxgk_share.cpp`). It works inside one program, not between two.
+
 **Direct3D 12** runs on WARP with display driver model 2: programs submit command lists to queues, wait
 for fences in shared memory, and use the GPU's addresses, which for WARP are those of the process
 (`dxgk_work.cpp`). The kernel keeps the order of submissions, waits and signals; WARP's threads draw.
 **Direct3D 9** is WARP's too, which has that driver interface itself.
+
+**OpenGL.** Windows' `opengl32.dll` draws 1.1 itself and loads a driver for the rest. Ours is `pntgl.dll` (`driver/glicd`), OpenGL 3.3
+with the old parts, for each of the three processors. It draws with Direct3D 11, on whatever adapter that has:
+
+- `glsl.cpp` translates a program's GLSL to HLSL, for all of its stages at once, and Windows' `d3dcompiler_47.dll` compiles that.
+  What depends on the state while drawing, such as the size of points or the kind of the bound textures, makes variants of a shader.
+- `draw.cpp` makes Direct3D's state objects and input layouts out of OpenGL's state, and buffers that Direct3D can take as they are used.
+  Lines that are wide, points, and quads become triangles, by a geometry shader or by other indices.
+- `old.cpp` has `glBegin`, the matrices, display lists, light and fog, as a shader that is made for the state.
+- OpenGL counts rows from below. Everything is drawn upside down into textures, and turned on the way to the window.
 
 The GPU adapter is there when `pntgpu` is next to the kernel and `pntd3d.dll` in System32;
 otherwise programs get WARP. The app first runs `pntgpu --probe`, which opens the driver, looks for what
@@ -292,13 +329,19 @@ GPUs differ, and `pntgpu` makes up for it (`server.cpp`):
   `/dev/dma_heap` or the older `/dev/ion`, and Vulkan imports it (Mali). Each is tried by writing on one side and reading on the other.
 - **Vulkan 1.1** (`g_old`): render passes and framebuffers stand in for dynamic rendering, and all state is part of the pipelines.
 - **What is missing** is done otherwise: buffers and images of zeros for null descriptors, copies for instance steps, two
-  passes for blending with two sources, 32 bits of depth for 24, and block formats are unpacked on upload.
+  passes for blending with two sources, 32 bits of depth for 24, block formats are unpacked on upload, and pixel shaders leave out
+  what is beyond a clip distance.
 
 **Presenting.** There is no DWM. A frame is copied into the window's surface, for both the blt
 and the flip model. Trees of DirectComposition visuals are drawn by the process that made them
 into an overlay of its window (`dcomp.cpp`). This happens on a thread of its own, so that a present does not wait for it, and
   only what has changed goes to the screen. A visual can also belong to another process than the
 window, as in Chromium, whose GPU process draws for the browser's windows.
+
+`Windows.UI.Composition`, with which Office draws its pages, makes the same visuals and more: brushes with colours and pictures,
+clips, and expressions that move one thing by another. What a program scrolls is an `InteractionTracker`, and the window manager
+tells it where that is. `pntui.dll` (`driver/ui`) does so instead: programs get it for this one class, and it passes all else on to Windows' own.
+Shadows, effects and animations by key frames are not drawn.
 
 Known limits:
 
@@ -315,11 +358,12 @@ Known limits:
 as `lib/arm64-v8a/libpocketnt.so`, since an app may only execute files from its native
 library directory; `libpntgpu.so` next to it is `pntgpu`. The app imports a root into its
 private files, or makes one on the phone (below). `libpntsound.so` is `pntsound`. The APK also carries
-`pntshell.exe`, `pntd3d.dll` and `pntaudio.dll` and replaces those in the root when they differ.
+`pntshell.exe`, `pntd3d.dll`, `pntaudio.dll`, `pntsxs.dll` and `pntui.dll` and replaces those in the root when they differ.
 
 `Session` starts the kernel (`--session`) and lives as long as the app, kept alive by a foreground service.
 `MainActivity` shows the desktop, `ProgramActivity` one program's window. Each connects to the host's socket on its
 own, gets a frame buffer as shared memory with the rectangles that changed, and sends input (`Link`, `PanelView`).
+The host draws the next picture into that memory only when `Link` has said that it copied the last one.
 The desktop's connection also carries clipboard text, the list of windows, and requests to start programs.
 
 **Setup.** `setup/` is `pntsetup`, an Android program that reads Windows images: UDF in ISO files, and WIM with

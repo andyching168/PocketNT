@@ -4,18 +4,34 @@
 
 #include <shellapi.h>
 
+#include <atomic>
+#include <map>
+#include <mutex>
 #include <string>
+#include <tuple>
 
 #include "texts.hpp"
 
 namespace ui {
 
-static int g_dpi = 96;
+static std::atomic<int> g_dpi{96};
 static LOGFONTW g_base;
 
 COLORREF kBar, kPanel, kBorder, kHover, kActive, kField, kText, kFaint, kAccent, kAlert;
 
+// Programs, and Explorer's windows, have dark colours of their own for a Windows that is dark. They read it from here.
+// Only a change is told to them: who sets it in the registry has it so until the app's theme is another one.
 void keep_theme(const wchar_t *name) {
+    static const wchar_t kThemes[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", kTold[] = L"ThemeForPrograms";
+    wchar_t told[16] = L"";
+    DWORD size = sizeof told;
+    RegGetValueW(HKEY_CURRENT_USER, kKey, kTold, RRF_RT_REG_SZ, nullptr, told, &size);
+    if (wcscmp(told, name)) {
+        const DWORD light = wcscmp(name, L"dark") != 0;
+        for (const wchar_t *v : {L"AppsUseLightTheme", L"SystemUsesLightTheme"}) RegSetKeyValueW(HKEY_CURRENT_USER, kThemes, v, REG_DWORD, &light, sizeof light);
+        RegSetKeyValueW(HKEY_CURRENT_USER, kKey, kTold, REG_SZ, name, static_cast<DWORD>((wcslen(name) + 1) * sizeof(wchar_t)));
+        SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    }
     RegSetKeyValueW(HKEY_CURRENT_USER, kKey, L"Theme", REG_SZ, name, static_cast<DWORD>((wcslen(name) + 1) * sizeof(wchar_t)));
 }
 
@@ -34,6 +50,26 @@ void load_theme() {
     }
 }
 
+HMENU popup_menu() {
+    HMENU menu = CreatePopupMenu();
+    if (GetRValue(kText) < 128) return menu;
+    static const HBRUSH dark = CreateSolidBrush(RGB(43, 43, 43));  // as Windows' own dark menus are
+    MENUINFO info{};
+    info.cbSize = sizeof info;
+    info.fMask = MIM_BACKGROUND;
+    info.hbrBack = dark;
+    SetMenuInfo(menu, &info);
+    return menu;
+}
+
+void refresh_dpi() {
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
+    int dpi = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    if (dpi > 0) g_dpi = dpi;
+}
+
 void init() {
     load_theme();
     g_dpi = static_cast<int>(GetDpiForSystem());
@@ -46,21 +82,22 @@ void init() {
 int px(int v) { return MulDiv(v, g_dpi, 96); }
 
 static HFONT cached(int size, bool bold, bool symbol) {
-    struct Entry { int size; bool bold, symbol; HFONT font; };
-    static Entry all[16];
-    static int count;
-    for (int i = 0; i < count; i++)
-        if (all[i].size == size && all[i].bold == bold && all[i].symbol == symbol) return all[i].font;
+    // Controls may still hold fonts from another scale. Reuse them by pixel height.
+    static std::map<std::tuple<int, bool, bool>, HFONT> all;
+    static std::mutex lock;
+    const int height = px(size);
+    std::lock_guard guard(lock);
+    HFONT &font = all[{height, bold, symbol}];
+    if (font) return font;
     LOGFONTW f = g_base;
-    f.lfHeight = -px(size);
+    f.lfHeight = -height;
     f.lfWeight = bold ? FW_BOLD : FW_NORMAL;
     if (symbol) {
         f.lfCharSet = DEFAULT_CHARSET;
         lstrcpyW(f.lfFaceName, L"Segoe Fluent Icons");
     }
-    HFONT made = CreateFontIndirectW(&f);
-    if (count < 16) all[count++] = {size, bold, symbol, made};
-    return made;
+    font = CreateFontIndirectW(&f);
+    return font;
 }
 
 HFONT font(int size, bool bold) { return cached(size, bold, false); }
@@ -86,6 +123,7 @@ const wchar_t *word(Word w) {
         {L"ShutdownUX.dll", 3016, L"Restart"},
         {L"Taskbar.dll", 602, L"Power"},
         {L"Taskbar.dll", 11100, L"Task Switching"},
+        {L"sendmail.dll", 21, L"Desktop (create shortcut)"},
         {L"", 0, L"PocketNT menu"},
     };
     static std::wstring have[static_cast<int>(Word::Count)];

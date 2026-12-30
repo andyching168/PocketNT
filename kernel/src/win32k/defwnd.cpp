@@ -43,7 +43,7 @@ Rect button_rect(Window* w, u32 hit) {
     i32 f = frame_size(w), x = w->rect().right - f, y = w->rect().top + f;
     i32 n = hit == 20 ? 0 : hit == 9 ? 1 : 2;
     if (n && !(s & (WS_MAXIMIZEBOX | WS_MINIMIZEBOX))) return Rect{};
-    return Rect{x - bw * (n + 1), y, x - bw * n, y + dp(23)};
+    return in_frame(w, Rect{x - bw * (n + 1), y, x - bw * n, y + dp(23)});
 }
 
 // WM_NCHITTEST for a point in screen coordinates.
@@ -71,7 +71,8 @@ u64 hit_test(Window* w, i32 x, i32 y) {
                 Rect b = button_rect(w, hit);
                 if (x >= b.left && x < b.right && y >= r.top) return hit;
             }
-            if ((s & WS_SYSMENU) && !(w->exstyle() & (WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME)) && x < r.left + frame_size(w) + dp(26))
+            if ((s & WS_SYSMENU) && !(w->exstyle() & (WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME)) &&
+                (mirrored(w) ? x >= r.right - frame_size(w) - dp(26) : x < r.left + frame_size(w) + dp(26)))
                 return 3;  // HTSYSMENU
             return 2;  // HTCAPTION
         }
@@ -81,7 +82,7 @@ u64 hit_test(Window* w, i32 x, i32 y) {
         i32 mt = r.top + frame_size(w) + ((s & WS_CAPTION) == WS_CAPTION ? dp(23) : 0);
         if (y >= mt && y < mt + menu_bar_height(w)) return 5;  // HTMENU
     }
-    if ((s & WS_VSCROLL) && x >= cl.right && x < cl.right + dp(17) && y >= cl.top && y < cl.bottom) return 7;
+    if (const Rect v = scroll_bar_rect(w, 1); (s & WS_VSCROLL) && x >= v.left && x < v.right && y >= v.top && y < v.bottom) return 7;
     if ((s & WS_HSCROLL) && y >= cl.bottom && y < cl.bottom + dp(17) && x >= cl.left && x < cl.right) return 6;
     return 18;  // HTBORDER
 }
@@ -217,7 +218,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
                 auto d = dc_get(wp);
                 if (!k || !d || !window(h)) continue;
                 i32* org = gp<i32>(d->user + dca::ptlViewportOrg);
-                i32 dx = k->client().left - w->client().left, dy = k->client().top - w->client().top;
+                i32 dx = d->mirrored() ? k->client().right - w->client().right : k->client().left - w->client().left, dy = k->client().top - w->client().top;
                 org[0] += dx;
                 org[1] += dy;
                 update_matrix(*d);
@@ -252,9 +253,11 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         return 0;
     }
     case 0x85:  // WM_NCPAINT
+        w->frame_ours = true;
         draw_frame(w);
         return 0;
     case 0x86:  // WM_NCACTIVATE
+        if (w->top_level() && w->nc_active != (wp != 0)) damage(w);
         w->nc_active = wp != 0;
         // user32's GetWindowInfo reads it there; ribbons colour their title by it.
         if (wp) w->f<u8>(wnd::state) |= 0x40;
@@ -293,8 +296,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         }
         return 0;
     case 0x205: {  // WM_RBUTTONUP
-        Rect cl = w->client();
-        send_message(c, w, 0x7b, w->hwnd, screen_point(cl.left + lo16(lp), cl.top + hi16(lp)));
+        send_message(c, w, 0x7b, w->hwnd, screen_point(screen_x(w, lo16(lp)), w->client().top + hi16(lp)));
         return 0;
     }
     case 0xa5:  // WM_NCRBUTTONUP
@@ -305,7 +307,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
     case 0x1f:  // WM_CANCELMODE
         if (Queue& q = queue_of(w->tid); q.capture == w->hwnd) {
             set_capture(q, 0);
-            if (q.menu_owner == w->hwnd) input_state().menu_ended = true;
+            if (q.menu_owner == w->hwnd) cancel_menu(c, w);
         }
         return 0;
     case 0x0c: {  // WM_SETTEXT
@@ -330,10 +332,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         erase_now(c, w);
         w->set_update(Rect{});
         w->erase = false;
-        if (w->ncpaint) {
-            w->ncpaint = false;
-            draw_frame(w);
-        }
+        if (w->ncpaint) paint_frame(c, w);
         return 0;
     case 0x10:  // WM_CLOSE
         destroy_window(c, w);
@@ -380,10 +379,10 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
         u32 low = static_cast<u32>(wp & 0xF);
         if (!enabled(w) || call_hooks(c, WH_CBT, HCBT_SYSCOMMAND, wp, lp) || w->dead) return 0;
         switch (wp & 0xFFF0) {
-        case 0xF000: move_size_loop(c, w, low ? low + 9 : 0, low == 0, lp); break;       // SC_SIZE
+        case 0xF000: move_size_loop(c, w, low ? low + 9 : 0, low == 0); break;           // SC_SIZE
         case 0xF010:                                                                      // SC_MOVE
             if (w->style() & WS_MINIMIZE) send_message(c, w, 0x112, 0xF120, lp);          // a tap restores
-            else move_size_loop(c, w, 2, low == 0, lp);
+            else move_size_loop(c, w, 2, low == 0);
             break;
         case 0xF020: if (!(w->style() & WS_MINIMIZE)) show_window(c, w, 6); break;        // SC_MINIMIZE
         case 0xF030:                                                                      // SC_MAXIMIZE
@@ -406,7 +405,7 @@ u64 def_window_proc(Call& c, Window* w, u32 msg, u64 wp, u64 lp, bool ansi) {
     case 0x104:  // WM_SYSKEYDOWN
         if (wp == 0x73 && (key_modifiers(queue_of(w->tid).keys) & 4)) {  // Alt+F4
             Window* t = w->top();
-            if (t->style() & WS_SYSMENU) post_message(t, 0x112, 0xF060, 0);
+            if (!(t->cls->style & 0x200 /*CS_NOCLOSE*/)) post_message(t, 0x112, 0xF060, 0);
         }
         return 0;
     case 0x105:  // WM_SYSKEYUP: Alt alone, or F10, goes to the menu
@@ -465,7 +464,7 @@ void fill_default_message_maps(u64 sh) {
 namespace {
 // Text in a message between an ANSI caller and a Unicode window, or the other way round.
 struct MessageText {
-    HeapBlock buf;
+    HeapBlock buf, names[2];
     u64 out = 0, room = 0;  // where text the window gives goes, and how many characters fit
     bool to_ansi = false;
     u64 lp;
@@ -479,14 +478,17 @@ struct MessageText {
         case 0x0C: case 0x1A: case 0xC2:                              // WM_SETTEXT, WM_SETTINGCHANGE, EM_REPLACESEL
         case 0x143: case 0x145: case 0x14A: case 0x14C: case 0x14D: case 0x158:  // CB_ with a string
         case 0x180: case 0x181: case 0x18C: case 0x18D: case 0x18F: case 0x196: case 0x1A2: {  // LB_ with one
-            if (from_ansi) {
-                std::u16string s = cp_to_utf16(g_config.acp, std::string(gp<char>(lp0)));
-                buf.alloc((s.size() + 1) * 2);
-                std::memcpy(gp<void>(buf.p), s.c_str(), (s.size() + 1) * 2);
-            } else {
-                std::string s = cp_from_utf16(g_config.acp, std::u16string(gp<char16_t>(lp0)));
-                buf.alloc(s.size() + 1);
-                std::memcpy(gp<void>(buf.p), s.c_str(), s.size() + 1);
+            other_kind(lp0, from_ansi, buf);
+            break;
+        }
+        case 0x01: case 0x81: {  // WM_CREATE, WM_NCCREATE: a CREATESTRUCT, with the window's name and its class's
+            buf.alloc(sizeof(CreateStruct));
+            CreateStruct& cs = *gp<CreateStruct>(buf.p);
+            cs = *gp<CreateStruct>(lp0);
+            u64* const at[2] = {&cs.lpszName, &cs.lpszClass};
+            for (int i = 0; i < 2; ++i) {
+                if (*at[i] < 0x10000 || (*gp<u8>(*at[i]) == 0xFF && (from_ansi || *gp<u16>(*at[i]) == 0xFFFF))) continue;  // a resource
+                *at[i] = other_kind(*at[i], from_ansi, names[i]);
             }
             break;
         }
@@ -505,6 +507,18 @@ struct MessageText {
             to_ansi = from_ansi;
         }
         lp = buf.p;
+    }
+    static u64 other_kind(u64 text, bool from_ansi, HeapBlock& to) {
+        if (from_ansi) {
+            std::u16string s = cp_to_utf16(g_config.acp, std::string(gp<char>(text)));
+            to.alloc((s.size() + 1) * 2);
+            std::memcpy(gp<void>(to.p), s.c_str(), (s.size() + 1) * 2);
+        } else {
+            std::string s = cp_from_utf16(g_config.acp, std::u16string(gp<char16_t>(text)));
+            to.alloc(s.size() + 1);
+            std::memcpy(gp<void>(to.p), s.c_str(), s.size() + 1);
+        }
+        return to.p;
     }
     static u64 text_length(Call& c, Window* w, u32 msg, u64 wp) {
         i32 n = static_cast<i32>(send_message(c, w, msg, wp, 0));

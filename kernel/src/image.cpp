@@ -1,7 +1,9 @@
 #include "image.hpp"
+#include "syscall.hpp"
 
 #include "fs.hpp"
 
+#include <atomic>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -11,7 +13,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -91,16 +95,19 @@ bool x86_allowed() {
     }();
     return yes;
 #else
-    static const bool yes = [] {
+    static std::atomic<bool> yes{false};
+    if (yes) return true;
+    static const bool off = [] {
         const char* v = std::getenv("POCKETNT_X86");  // 0: do without
-        if (v && *v == '0') return false;
-        for (const char16_t* f : {u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", u"\\??\\C:\\Windows\\System32\\xtajit.dll"}) {
-            ResolvedPath rp;
-            if (!nt_success(resolve_nt_path(f, rp)) || !rp.exists) return false;
-        }
-        return true;
+        return v && *v == '0';
     }();
-    return yes;
+    if (off) return false;
+    // Only a yes is kept: the app can add these files while programs run, ntdll.dll as the last one.
+    for (const char16_t* f : {u"\\??\\C:\\Windows\\SysWOW64\\ntdll.dll", u"\\??\\C:\\Windows\\System32\\xtajit.dll"}) {
+        ResolvedPath rp;
+        if (!nt_success(resolve_nt_path(f, rp)) || !rp.exists) return false;
+    }
+    return yes = true;
 #endif
 }
 bool ImageInfo::runs() const {
@@ -273,12 +280,14 @@ static NTSTATUS parse_headers(int fd, const u8* hdr, ssize_t n, ImageInfo& out, 
     out.wide = wide;
     if (!wide) {
         // Only .NET code that is not for 32-bit processes alone: COMIMAGE_FLAGS_ILONLY 1, 32BITREQUIRED 2,
-        // which together with 32BITPREFERRED 0x20000 is a wish.
+        // which together with 32BITPREFERRED 0x20000 holds for programs, not for libraries.
         u32 flags = 0;
         if (!dir(14) || !read_rva(fd, out, dir(14) + 16, &flags, 4) || !(flags & 1) || ((flags & 2) && !(flags & 0x20000)))
             out.il_only = false;
         else
             out.il_only = true;
+        out.managed = flags & 1;
+        out.prefers_x86 = out.il_only && (flags & 0x20002) == 0x20002;
         if (!out.il_only && out.machine != IMAGE_FILE_MACHINE_I386) return st::INVALID_IMAGE_FORMAT;
     }
     if (!out.size_of_image || out.size_of_headers > out.size_of_image) return st::INVALID_IMAGE_FORMAT;
@@ -471,8 +480,9 @@ struct Origin {
 };
 constexpr char kOriginMagic[8] = {'P', 'N', 'T', 'I', 'M', 'G', '0', '1'};
 constexpr char kOriginMagicPieces[8] = {'P', 'N', 'T', 'I', 'M', 'P', '0', '1'};  // made where atomics are replaced
-// Where they go: above what programs usually get, and the session (win32k::kSessionBase).
+// Where they go: above what programs usually get, and the session (win32k::g_session_base).
 constexpr u64 kSharedLow = 0x2000000000, kSharedHigh = 0x2F00000000;
+constexpr u64 kSharedLimit = 1ull << 30;  // Keep the on-disk image cache below 1 GiB.
 
 std::string g_images;  // the directory; empty: none
 std::vector<std::string> g_installed;  // the directories whose images are kept
@@ -493,10 +503,10 @@ bool same_origin(const Origin& a, const Origin& b) {
            a.changed_s == b.changed_s && a.changed_ns == b.changed_ns && a.path_len == b.path_len;
 }
 
-std::string shared_name(const std::string& path) {
+std::string shared_name(const std::string& path, bool ec = g_ec) {
     u64 h = 0xCBF29CE484222325;
     for (unsigned char c : path) h = (h ^ c) * 0x100000001B3;
-    if (g_ec) h = ~h;  // the view for x64 programs is a file of its own
+    if (ec) h = ~h;  // the view for x64 programs is a file of its own
     char name[24];
     std::snprintf(name, sizeof name, "/%016llx", static_cast<unsigned long long>(h));
     return g_images + name;
@@ -579,9 +589,15 @@ int shared_image(const Section& sec, Origin& o) {
         struct stat sb;
         if (fstat(fd, &sb) == 0 && sb.st_size >= static_cast<off_t>(align_up(sec.img.size_of_image, kPage) + kPage) &&
             pread(fd, &there, sizeof there, sb.st_size - static_cast<off_t>(kPage)) == sizeof there &&
-            same_origin(o, there) && there.image_size == sec.img.size_of_image) {
-            o = there;
-            return fd;
+            there.path_len <= kPage - sizeof there && same_origin(o, there) && there.image_size == sec.img.size_of_image) {
+            std::string from(there.path_len, '\0');
+            if (pread(fd, from.data(), from.size(), sb.st_size - static_cast<off_t>(kPage) + sizeof there) ==
+                    static_cast<ssize_t>(from.size()) && from == sec.host_path) {
+                timespec used[2] = {{0, UTIME_OMIT}, {time(nullptr), 0}};
+                futimens(fd, used);
+                o = there;
+                return fd;
+            }
         }
         ::close(fd);
     }
@@ -635,7 +651,7 @@ NTSTATUS map_shared_image(const std::shared_ptr<Section>& sec, int fd, u64 made_
     return st::SUCCESS;
 }
 
-// Once a day: what was made from files that are gone or have changed.
+// Once a day: discard stale images and keep the cache bounded.
 void tidy_shared_images() {
     const std::string mark = g_images + "/tidied";
     struct stat sb;
@@ -646,6 +662,9 @@ void tidy_shared_images() {
     ::close(m);
     DIR* d = opendir(g_images.c_str());
     if (!d) return;
+    struct Cached { std::string path; u64 size; time_t used; };
+    std::vector<Cached> cached;
+    u64 total = 0;
     while (dirent* e = readdir(d)) {
         const std::string name = e->d_name, path = g_images + "/" + name;
         if (name.compare(0, 4, "new.") == 0) {
@@ -658,16 +677,31 @@ void tidy_shared_images() {
         char tail[kPage + 1] = {};
         bool good = fstat(fd, &sb) == 0 && sb.st_size > static_cast<off_t>(kPage) &&
                     pread(fd, tail, kPage, sb.st_size - static_cast<off_t>(kPage)) == static_cast<ssize_t>(kPage);
+        const u64 size = good ? static_cast<u64>(sb.st_size) : 0;
+        const time_t used = good ? sb.st_mtime : 0;
         ::close(fd);
         Origin was, is;
         std::memcpy(&was, tail, sizeof was);
-        const std::string from = tail + sizeof was;
+        good = good && was.path_len <= kPage - sizeof was;
+        const std::string from(tail + sizeof was, good ? was.path_len : 0);
         int src = good ? ::open(from.c_str(), O_RDONLY | O_CLOEXEC) : -1;
-        good = src >= 0 && origin_of(src, from, is) && same_origin(was, is);
+        good = src >= 0 && (shared_name(from, false) == path || shared_name(from, true) == path) &&
+               origin_of(src, from, is) && same_origin(was, is);
         if (src >= 0) ::close(src);
         if (!good) unlink(path.c_str());
+        else {
+            cached.push_back({path, size, used});
+            total += size;
+        }
     }
     closedir(d);
+    if (total > kSharedLimit) {
+        std::sort(cached.begin(), cached.end(), [](const Cached& a, const Cached& b) { return a.used < b.used; });
+        for (const auto& image : cached) {
+            if (total <= kSharedLimit) break;
+            if (unlink(image.path.c_str()) == 0) total -= image.size;
+        }
+    }
 }
 
 }  // namespace
@@ -676,7 +710,8 @@ void images_init(const std::string& root, bool tidy) {
     if (const char* e = std::getenv("POCKETNT_SHARED_IMAGES"); e && *e == '0') return;
     g_images = root + (old_cpu() ? ".images-old-cpu" : ".images");
     if (mkdir(g_images.c_str(), 0700) != 0 && errno != EEXIST) return g_images.clear();
-    for (const char* d : {"/Windows/", "/Program Files/", "/Program Files (x86)/", "/Program Files (Arm)/"})
+    for (const char* d : {"/Windows/", "/Program Files/", "/Program Files (x86)/", "/Program Files (Arm)/",
+                          "/Users/user/AppData/Local/Programs/", "/Users/user/AppData/Local/Apps/2.0/"})
         g_installed.push_back(root + d);
     if (tidy) tidy_shared_images();
 }
@@ -710,7 +745,7 @@ static void patch_wow64cpu(const Section& sec, u64 at) {
 }
 #endif
 
-NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
+static NTSTATUS map_image_impl(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
     const ImageInfo& img = sec->img;
     // A 32-bit program that looks into a 64-bit file has to get it where its pointers reach.
     u64 below = img.wide ? zero_bits : 0;
@@ -771,6 +806,54 @@ NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits
     return st::SUCCESS;
 }
 
+// Where the filter does not see every system call, those in Windows' DLLs become an instruction that always faults.
+static void replace_calls(const Section& sec, u64 base) {
+    const std::string& path = sec.host_path;
+    const size_t slash = path.rfind('/');
+    const char* name = path.c_str() + (slash == std::string::npos ? 0 : slash + 1);
+    auto begins = [&](const char* with) { return strncasecmp(name, with, std::strlen(with)) == 0; };
+    // ntdll.dll and win32u.dll, and the translators, which have calls of their own.
+    if (!begins("ntdll.dll") && !begins("win32u.dll") && !begins("xtajit") && !begins("wow64")) return;
+    int changed = 0;
+    for (auto& s : sec.img.sections) {
+        if (!(s.chars & 0x20000000)) continue;  // IMAGE_SCN_MEM_EXECUTE
+        const u64 from = base + s.va, to = from + (std::min(s.vsize, s.raw_size) & ~3u);
+        for (u64 page = align_down(from, kPage); page < to; page += kPage) {
+            std::vector<u32> code;  // a copy of the page once there is one to change: Android runs no changed page of a file
+            for (u64 at = std::max(page, from); at + 4 <= to && at < page + kPage; at += 4) {
+                const u32* p = gp<u32>(at);
+                if ((p[0] & 0xFFE0001F) != kSvc || (p[0] >> 5 & 0xFFFF) >= 0x2000) continue;  // the numbers of services end there
+                if (code.empty()) code.assign(gp<u32>(page), gp<u32>(page + kPage));
+                code[(at - page) / 4] ^= kSvc ^ kHvc;
+                ++changed;
+            }
+            if (code.empty()) continue;
+            void* there = gp<void>(page);
+            if (mmap(there, kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+                fatal("cannot change %s: %s", path.c_str(), strerror(errno));
+            std::memcpy(there, code.data(), kPage);
+            if (mprotect(there, kPage, PROT_READ | PROT_EXEC) != 0) fatal("cannot change %s: %s", path.c_str(), strerror(errno));
+            __builtin___clear_cache(gp<char>(page), gp<char>(page + kPage));
+        }
+    }
+    PN_INFO("[image] %d system calls of %s replaced", changed, path.c_str());
+}
+
+static NTSTATUS map_and_prepare(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
+    const NTSTATUS s = map_image_impl(sec, base, zero_bits);
+    if (g_untrapped && nt_success(s)) replace_calls(*sec, base);
+    return s;
+}
+
+NTSTATUS map_image(const std::shared_ptr<Section>& sec, u64& base, u64 zero_bits) {
+    if (g_verbose < 1 || !log_details()) return map_and_prepare(sec, base, zero_bits);
+    const auto began = std::chrono::steady_clock::now();
+    const NTSTATUS status = map_and_prepare(sec, base, zero_bits);
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
+    logf("[image] map %s: %lld us (0x%x)", sec->host_path.c_str(), static_cast<long long>(us), status);
+    return status;
+}
+
 SectionImageInformation image_information(const ImageInfo& img) {
     SectionImageInformation i{};
     i.TransferAddress = img.image_base + img.entry_rva;
@@ -785,36 +868,58 @@ SectionImageInformation image_information(const ImageInfo& img) {
     i.DllCharacteristics = img.dll_characteristics;
     i.Machine = img.machine;
     i.ImageContainsCode = img.contains_code;
-    i.ImageFlags = img.il_only ? 2 : 0;  // ComPlusILOnly
+    // ComPlusNativeReady, for any processor; ComPlusILOnly; ComPlusPrefer32bit
+    i.ImageFlags = (img.il_only && !img.prefers_x86 ? 1 : 0) | (img.il_only || img.managed ? 2 : 0) | (img.prefers_x86 ? 0x20 : 0);
     i.LoaderFlags = img.loader_flags;
     i.ImageFileSize = img.file_size;
     i.CheckSum = img.checksum;
     return i;
 }
 
-void pe_exports(u64 base, const std::function<void(const char*, u64)>& fn) {
-    u32 lfanew = *gp<u32>(base + 0x3C);
-    u64 oh = base + lfanew + 24;
-    const u32 dirs = *gp<u16>(oh) == 0x20B ? 0x70 : 0x60;
-    u32 rva = *gp<u32>(oh + dirs), size = *gp<u32>(oh + dirs + 4);
-    if (!rva || !size) return;
-    u64 ed = base + rva;
-    u32 nnames = *gp<u32>(ed + 0x18);
-    u64 funcs = base + *gp<u32>(ed + 0x1C);
-    u64 names = base + *gp<u32>(ed + 0x20);
-    u64 ords = base + *gp<u32>(ed + 0x24);
-    for (u32 i = 0; i < nnames; ++i) {
-        const char* name = gp<const char>(base + *gp<u32>(names + 4 * i));
-        u16 ord = *gp<u16>(ords + 2 * i);
-        u32 frva = *gp<u32>(funcs + 4 * ord);
-        if (frva >= rva && frva < rva + size) continue;  // forwarder
+namespace {
+struct Exports {
+    u64 base, dir = 0;  // the export directory, 0: none
+    u32 rva, size;
+
+    explicit Exports(u64 b) : base(b) {
+        const u64 oh = base + *gp<u32>(base + 0x3C) + 24;
+        const u32 dirs = *gp<u16>(oh) == 0x20B ? 0x70 : 0x60;
+        rva = *gp<u32>(oh + dirs), size = *gp<u32>(oh + dirs + 4);
+        if (rva && size) dir = base + rva;
+    }
+    // Where one is, by its place in the table; 0 for one of another DLL (a forwarder).
+    u64 at(u32 index) const {
+        u32 frva = *gp<u32>(base + *gp<u32>(dir + 0x1C) + 4 * index);
+        if (!frva || (frva >= rva && frva < rva + size)) return 0;
         if (const u64 m = g_ec ? chpe_of(base) : 0) {
             const u32 r = *gp<u32>(m + 0x10), rn = *gp<u32>(m + 0x34);
             for (u32 k = 0; k < rn; ++k)
                 if (*gp<u32>(base + r + 8 * k) == frva) { frva = *gp<u32>(base + r + 8 * k + 4); break; }
         }
-        fn(name, base + frva);
+        return base + frva;
     }
+};
+}  // namespace
+
+void pe_exports(u64 base, const std::function<void(const char*, u64)>& fn) {
+    const Exports all(base);
+    const u64 ed = all.dir;
+    if (!ed) return;
+    u32 nnames = *gp<u32>(ed + 0x18);
+    u64 names = base + *gp<u32>(ed + 0x20);
+    u64 ords = base + *gp<u32>(ed + 0x24);
+    for (u32 i = 0; i < nnames; ++i) {
+        const char* name = gp<const char>(base + *gp<u32>(names + 4 * i));
+        u16 ord = *gp<u16>(ords + 2 * i);
+        if (const u64 va = all.at(ord)) fn(name, va);
+    }
+}
+
+u64 pe_export(u64 base, u32 ordinal) {
+    const Exports all(base);
+    if (!all.dir) return 0;
+    const u32 index = ordinal - *gp<u32>(all.dir + 0x10);
+    return index < *gp<u32>(all.dir + 0x14) ? all.at(index) : 0;
 }
 
 u64 pe_export(u64 base, const char* want) {
@@ -823,6 +928,24 @@ u64 pe_export(u64 base, const char* want) {
         if (!found && std::strcmp(name, want) == 0) found = va;
     });
     return found;
+}
+
+u64 loaded_dll(const char16_t* want) {
+    // PEB.Ldr, its InLoadOrderModuleList, and DllBase and BaseDllName of the LDR_DATA_TABLE_ENTRYs there
+    const u32 ldr = g_wow ? 0xC : 0x18, list = g_wow ? 0xC : 0x10, dll = g_wow ? 0x18 : 0x30, name = g_wow ? 0x2C : 0x58, ptr = g_wow ? 4 : 8;
+    auto at = [](u64 p) { return g_wow ? *gp<u32>(p) : *gp<u64>(p); };
+    auto& as = AddressSpace::get();
+    const u64 data = at(process().peb + (g_wow ? kWowPeb : 0) + ldr), head = data + list;
+    if (!data) return 0;
+    int left = 1024;  // other threads may load something meanwhile
+    for (u64 e = at(head); e != head && left-- && as.readable(e, name + 2 * ptr); e = at(e)) {
+        const u64 text = at(e + name + ptr);
+        const u32 size = *gp<u16>(e + name);
+        if (size == 2 * std::char_traits<char16_t>::length(want) && as.readable(text, size) &&
+            upcase(std::u16string(gp<char16_t>(text), size / 2)) == want)
+            return at(e + dll);
+    }
+    return 0;
 }
 
 std::vector<u8> pe_section_bytes(const std::string& host_path, const char* name) {
